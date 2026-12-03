@@ -374,9 +374,11 @@ HTTP/HTTPS 使用标准代理传输；`socks5` 在本机解析目标域名，`so
 - `turn`（默认 3478）和 `turns`（默认 5349，TLS）都需要服务器支持 RFC 6062 TCP 中继。支持账号密码及匿名节点，也可粘贴形如 `turn:relay.example.com?transport=tcp` 的 RFC 7065 地址。高级参数 `realm` 可用于指定认证域。
 - `sstp`（默认 443）需要 MS-CHAPv2 用户名和密码以及 IPv4 地址协商。可用 `mtu=1280` 调整 MTU（576–1400，默认 1400）。使用用户态网络栈，无需系统 TUN、PPP 设备或额外容器权限。
 - `turns` 和 `sstp` 默认验证服务器证书。可用 `sni` 指定证书名称，也可通过 `ca` 指定当前进程可读的 PEM 文件（SSTP 自定义 CA 支持 Linux）。仅在明确接受风险时设置 `insecure=true`。URL 凭据包含保留字符时需做百分号编码，例如 `p%40ss`。
-- 桥接进程按节点启动并复用，使用本机 DNS 和本地带认证的 SOCKS5，仅传输 TCP。选中节点连接失败时按代理池规则报错。
+- 桥接进程按节点启动并复用，默认使用本机 DNS，设置 `dns_servers` 或 `WB2A_DNS` 时沿用网关配置。桥接仅传输 TCP，面板会分别报告认证、DNS、连接错误和桥接满载。
+- 编辑时，同一节点的密码可留空保留原值。修改协议、服务器、端口、用户名或 TLS / Realm 认证设置后，需要重新填写密码。
+- Clash 格式可填写桥接参数，例如 `transport: tcp`、`sni`、`realm`、`ca` 和 `mtu`。面板会报告与所选协议冲突或无法应用的选项。
 
-Docker 镜像和发行包都包含 `wb2api-proxy-bridge`。自行编译时，使用 Go 1.27.4 或以上版本在仓库根执行下方命令，将桥接程序放到 `wb2api` 同目录（Windows 文件名加 `.exe`），也可通过环境变量 `WB2A_PROXY_BRIDGE` 指定其路径。 面板自动更新只替换主程序。使用自动更新的原生部署，需要从同版本发行包另行复制桥接程序。
+Docker 镜像和发行包都包含 `wb2api-proxy-bridge`。自行编译时，使用 Go 1.27.4 或以上版本在仓库根执行下方命令，将桥接程序放到 `wb2api` 同目录（Windows 文件名加 `.exe`），也可通过环境变量 `WB2A_PROXY_BRIDGE` 指定其路径。面板更新会校验发行包，配套替换主程序和桥接程序，并在启动失败时回滚。升级仍使用旧版更新器的原生部署时，可直接解压新版发行包中的两个程序到同一目录。
 
 ```bash
 go -C proxybridge build -trimpath -o ../wb2api-proxy-bridge .

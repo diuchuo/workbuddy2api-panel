@@ -22,18 +22,21 @@ import (
 )
 
 type config struct {
-	Scheme     string `json:"scheme"`
-	Server     string `json:"server"`
-	Port       int    `json:"server_port"`
-	Username   string `json:"username"`
-	Password   string `json:"password"`
-	ServerName string `json:"tls_server_name"`
-	CAFile     string `json:"ca_file"`
-	Insecure   bool   `json:"insecure"`
-	Realm      string `json:"realm"`
-	MTU        int    `json:"mtu"`
-	ListenPort int    `json:"listen_port"`
-	SOCKSToken string `json:"socks_token"`
+	Scheme     string   `json:"scheme"`
+	Server     string   `json:"server"`
+	Port       int      `json:"server_port"`
+	Username   string   `json:"username"`
+	Password   string   `json:"password"`
+	ServerName string   `json:"tls_server_name"`
+	CAFile     string   `json:"ca_file"`
+	Insecure   bool     `json:"insecure"`
+	Realm      string   `json:"realm"`
+	MTU        int      `json:"mtu"`
+	ListenPort int      `json:"listen_port"`
+	SOCKSToken string   `json:"socks_token"`
+	Version    int      `json:"version"`
+	DNSServers []string `json:"dns_servers"`
+	resolver   *net.Resolver
 }
 
 type dialFunc func(context.Context, string) (net.Conn, error)
@@ -103,7 +106,7 @@ func main() {
 	version := flag.Bool("version", false, "show supported protocols")
 	flag.Parse()
 	if *version {
-		fmt.Println("wb2api-proxy-bridge 1 (TURN RFC6062; SSTP MS-CHAPv2)")
+		fmt.Printf("wb2api-proxy-bridge %d (TURN RFC6062; SSTP MS-CHAPv2)\n", bridgeWireVersion)
 		return
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -121,7 +124,11 @@ func main() {
 	}()
 	started := false
 	err := run(ctx, cfg, func(port int) error {
-		err := encoder.Encode(map[string]int{"port": port})
+		reply := map[string]int{"port": port}
+		if cfg.Version == bridgeWireVersion {
+			reply["version"] = bridgeWireVersion
+		}
+		err := encoder.Encode(reply)
 		started = err == nil
 		return err
 	})
@@ -137,7 +144,7 @@ func main() {
 func run(ctx context.Context, cfg config, ready func(int) error) error {
 	token, err := hex.DecodeString(cfg.SOCKSToken)
 	if err != nil || len(token) != 32 || cfg.Server == "" || cfg.Port < 1 || cfg.Port > 65535 ||
-		cfg.ListenPort < 0 || cfg.ListenPort > 65535 {
+		cfg.ListenPort < 0 || cfg.ListenPort > 65535 || (cfg.Version != 0 && cfg.Version != bridgeWireVersion) {
 		return errors.New("invalid_config")
 	}
 	// SSTP authenticates with MS-CHAPv2, so it always needs credentials.
@@ -152,6 +159,7 @@ func run(ctx context.Context, cfg config, ready func(int) error) error {
 		// 被无声改写；收紧后超限配置在启动期即报 invalid_config。
 		return errors.New("invalid_config")
 	}
+	cfg.resolver = newDNSResolver(cfg.DNSServers)
 	if cfg.ServerName == "" {
 		cfg.ServerName = cfg.Server
 	}
@@ -178,13 +186,13 @@ func run(ctx context.Context, cfg config, ready func(int) error) error {
 		// a 401 challenge first), so they get the raw dialer instead.
 		mode, err := detectTURNMode(ctx, cfg, tlsConfig)
 		if err != nil {
-			return errors.New("turn_probe_failed_check_server")
+			return turnStartupError(err)
 		}
 		if mode != "anonymous" && (cfg.Username == "" || cfg.Password == "") {
 			return errors.New("turn_credentials_required")
 		}
 		dial = func(ctx context.Context, target string) (net.Conn, error) {
-			return dialResolved(ctx, target, false, func(ctx context.Context, addr *net.TCPAddr) (net.Conn, error) {
+			return cfg.dialResolved(ctx, target, false, func(ctx context.Context, addr *net.TCPAddr) (net.Conn, error) {
 				if mode == "anonymous" {
 					return cfg.dialTURNAnonymous(ctx, addr, tlsConfig)
 				}
@@ -204,12 +212,17 @@ func run(ctx context.Context, cfg config, ready func(int) error) error {
 	if err := ready(listener.Addr().(*net.TCPAddr).Port); err != nil {
 		return errors.New("ready_write_failed")
 	}
+	if cfg.Version == bridgeWireVersion {
+		return serveBridge(ctx, listener, func(ctx context.Context, conn net.Conn, busy bool) {
+			handleBridgeIPC(ctx, conn, dial, cfg.SOCKSToken, busy)
+		})
+	}
 	return serveSOCKS(ctx, listener, dial, cfg.SOCKSToken)
 }
 
 // Resolve locally and pass only numeric targets to protocol clients. The helper
 // never uses the ordinary TCP dialer for a target connection.
-func dialResolved(ctx context.Context, target string, ipv4Only bool, dial func(context.Context, *net.TCPAddr) (net.Conn, error)) (net.Conn, error) {
+func (c config) dialResolved(ctx context.Context, target string, ipv4Only bool, dial func(context.Context, *net.TCPAddr) (net.Conn, error)) (net.Conn, error) {
 	host, portText, err := net.SplitHostPort(target)
 	if err != nil {
 		return nil, errors.New("invalid_target")
@@ -220,7 +233,7 @@ func dialResolved(ctx context.Context, target string, ipv4Only bool, dial func(c
 	}
 	// Must not use net.DefaultResolver: yuhaiin's netapi package replaces it
 	// with an uninitialized bootstrap resolver (see dns.go).
-	ips, err := systemResolver.LookupIPAddr(ctx, host)
+	ips, err := c.dnsResolver().LookupIPAddr(ctx, host)
 	if err != nil {
 		return nil, errors.New("target_dns_failed")
 	}

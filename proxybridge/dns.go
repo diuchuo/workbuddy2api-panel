@@ -34,10 +34,40 @@ import (
 // touching the hijacked net.DefaultResolver.
 var systemResolver = &net.Resolver{PreferGo: true}
 
-// dialer returns a net.Dialer bound to systemResolver. Every bridge dial that
-// may receive a hostname must use this instead of a bare net.Dialer.
-func dialer() *net.Dialer {
-	return &net.Dialer{KeepAlive: 30 * time.Second, Resolver: systemResolver}
+func (c config) dnsResolver() *net.Resolver {
+	if c.resolver != nil {
+		return c.resolver
+	}
+	return systemResolver
+}
+
+func (c config) serverDialer() *net.Dialer {
+	return &net.Dialer{KeepAlive: 30 * time.Second, Resolver: c.dnsResolver()}
+}
+
+func newDNSResolver(servers []string) *net.Resolver {
+	if len(servers) == 0 {
+		return systemResolver
+	}
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var lastErr error
+			dialer := net.Dialer{Timeout: 5 * time.Second}
+			for _, server := range servers {
+				addr := server
+				if _, _, err := net.SplitHostPort(addr); err != nil {
+					addr = net.JoinHostPort(strings.Trim(addr, "[]"), "53")
+				}
+				conn, err := dialer.DialContext(ctx, network, addr)
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			return nil, lastErr
+		},
+	}
 }
 
 type systemDNS struct{}

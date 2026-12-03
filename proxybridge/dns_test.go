@@ -1,19 +1,22 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-func resolverFixture(t *testing.T) *net.Resolver {
+func resolverFixture(t *testing.T) string {
 	t.Helper()
 	server, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
@@ -51,9 +54,7 @@ func resolverFixture(t *testing.T) *net.Resolver {
 			}
 		}
 	}()
-	return &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "udp4", server.LocalAddr().String())
-	}}
+	return server.LocalAddr().String()
 }
 
 func TestTURNHostnameServerAndTargetUseSystemResolver(t *testing.T) {
@@ -61,7 +62,7 @@ func TestTURNHostnameServerAndTargetUseSystemResolver(t *testing.T) {
 	// target lookup may depend on that process-global resolver being usable.
 	original := net.DefaultResolver
 	originalSystem := systemResolver
-	systemResolver = resolverFixture(t)
+	systemResolver = newDNSResolver([]string{resolverFixture(t)})
 	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
 		return nil, errors.New("default_resolver_must_not_be_used")
 	}}
@@ -81,7 +82,7 @@ func TestTURNHostnameServerAndTargetUseSystemResolver(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			conn, err := dialResolved(ctx, net.JoinHostPort("target.proxy.test", strconv.Itoa(peer.Port)), false,
+			conn, err := (config{}).dialResolved(ctx, net.JoinHostPort("target.proxy.test", strconv.Itoa(peer.Port)), false,
 				func(ctx context.Context, addr *net.TCPAddr) (net.Conn, error) {
 					return cfg.dialTURN(ctx, addr, tlsConfig)
 				})
@@ -99,5 +100,56 @@ func TestTURNHostnameServerAndTargetUseSystemResolver(t *testing.T) {
 				t.Fatalf("hostname relay failed: %v", err)
 			}
 		})
+	}
+}
+
+func TestConfiguredBridgeDNSResolvesRelayAndTarget(t *testing.T) {
+	cfg := turnFixture(t, false)
+	cfg.Server = "relay.proxy.test"
+	cfg.DNSServers = []string{resolverFixture(t)}
+	cfg.Version = bridgeWireVersion
+	cfg.SOCKSToken = strings.Repeat("a", 64)
+	peer := echoFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	ports := make(chan int, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, cfg, func(port int) error { ports <- port; return nil })
+	}()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	var port int
+	select {
+	case port = <-ports:
+	case <-time.After(5 * time.Second):
+		t.Fatal("configured DNS did not resolve the relay")
+	}
+	conn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	target := net.JoinHostPort("target.proxy.test", strconv.Itoa(peer.Port))
+	if err := json.NewEncoder(conn).Encode(bridgeDialRequest{cfg.SOCKSToken, target, 4_000}); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	line, err := reader.ReadSlice('\n')
+	var reply bridgeDialReply
+	if err != nil || json.Unmarshal(line, &reply) != nil || reply.Status != "ok" {
+		t.Fatalf("configured DNS did not resolve the target: %q, %v", line, err)
+	}
+	payload := []byte("configured DNS relay")
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(reader, got); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("unexpected relayed payload %q: %v", got, err)
 	}
 }

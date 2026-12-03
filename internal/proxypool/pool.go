@@ -103,6 +103,7 @@ type health struct {
 	successes   int
 	checkedAt   time.Time
 	attemptedAt time.Time
+	retryAt     time.Time
 	latencyMS   int64
 	lastError   string
 }
@@ -160,6 +161,7 @@ type Manager struct {
 	requested  map[string]bool
 	transports map[string]*http.Transport
 	bridges    map[string]*bridgeRoute
+	bridgeDNS  []string
 	base       *http.Transport
 	dialer     *net.Dialer
 	tlsOver    TLSOverFunc // 经代理的 HTTPS 用它在隧道上握手（SetTLSOver）；nil = net/http 原生握手
@@ -433,7 +435,12 @@ func (m *Manager) Update(id string, in Input) error {
 				_, supplied := u.User.Password()
 				if !supplied && old.User != nil {
 					if password, ok := old.User.Password(); ok {
-						u.User = url.UserPassword(u.User.Username(), password)
+						usesBridge := bridgePort(old.Scheme) != "" || bridgePort(u.Scheme) != ""
+						if !usesBridge || sameBridgeCredentialScope(old, u) {
+							u.User = url.UserPassword(u.User.Username(), password)
+						} else if in.Password == "" {
+							return errors.New("changing a TURN/SSTP proxy endpoint or authentication settings requires its password")
+						}
 					}
 				}
 			}
@@ -474,13 +481,17 @@ func (m *Manager) Update(id string, in Input) error {
 	return ErrNotFound
 }
 
+func (m *Manager) resetHealthLocked(id string) {
+	m.generation[id]++
+	delete(m.health, id)
+}
+
 func (m *Manager) resetLocked(id string) {
 	if route := m.bridges[id]; route != nil {
 		delete(m.bridges, id)
 		route.retire()
 	}
-	m.generation[id]++
-	delete(m.health, id)
+	m.resetHealthLocked(id)
 	delete(m.exit, id) // 换了地址就是换了出口，旧画像不能留着
 	// 按前缀清：transports 的键是 nodeID 或 nodeID+"\x00"+凭据键（见 transportKey）。
 	// 只删裸 id 会把按账号分出来的池留在 map 里——它们还指着旧地址的拨号器，
@@ -608,12 +619,22 @@ func (m *Manager) Configure(s Settings) error {
 	if d.Settings == s {
 		return nil
 	}
+	urlChanged := d.Settings.URL != s.URL
 	d.Settings = s
 	if err := m.commitLocked(d); err != nil {
 		return err
 	}
 	for _, n := range d.Nodes {
-		m.resetLocked(n.ID)
+		if urlChanged {
+			m.resetHealthLocked(n.ID)
+			continue
+		}
+		// Invalidate results from probes using the previous policy while keeping
+		// the last verdict available until the next probe.
+		m.generation[n.ID]++
+		h := m.health[n.ID]
+		h.attemptedAt, h.retryAt = time.Time{}, time.Time{}
+		m.health[n.ID] = h
 	}
 	return nil
 }

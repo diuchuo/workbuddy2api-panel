@@ -53,6 +53,7 @@ func TestInstallFixtureProcess(t *testing.T) {
 	}
 	sum := sha256.Sum256(archive)
 	m := New("2026.10.22.1823", "example/project", "", Settings{})
+	m.RequireProxyBridge()
 	m.SetRestart(func() {})
 	m.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		body := archive
@@ -144,6 +145,12 @@ func TestInstallReplacesRestartsAndRecovers(t *testing.T) {
 			if err := os.WriteFile(target, original, 0700); err != nil {
 				t.Fatal(err)
 			}
+			bridgeTarget := filepath.Join(dir, proxyBridgeBinaryName())
+			if mode != "broken" {
+				if err := os.WriteFile(bridgeTarget, []byte("old bridge"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
 			var buf bytes.Buffer
 			zw := zip.NewWriter(&buf)
 			// 发布包固定使用 wb2api 名称，不能用测试二进制的扩展名（Go 1.26 为 .test）。
@@ -164,6 +171,15 @@ func TestInstallReplacesRestartsAndRecovers(t *testing.T) {
 			if _, err := entry.Write(next); err != nil {
 				t.Fatal(err)
 			}
+			bridgeHeader := &zip.FileHeader{Name: proxyBridgeBinaryName(), Method: zip.Deflate}
+			bridgeHeader.SetMode(0o700)
+			bridgeEntry, err := zw.CreateHeader(bridgeHeader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := bridgeEntry.Write([]byte("new bridge")); err != nil {
+				t.Fatal(err)
+			}
 			if err := zw.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -172,7 +188,7 @@ func TestInstallReplacesRestartsAndRecovers(t *testing.T) {
 			}
 
 			// 夹具进程：调 Install 排好 helper 后退出（helper 等它退出才替换文件）。
-			cmd := exec.Command(executable, "-test.run=^TestInstallFixtureProcess$", "-test.timeout=40s")
+			cmd := exec.Command(target, "-test.run=^TestInstallFixtureProcess$", "-test.timeout=40s")
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(),
 				"WB2API_UPDATE_FIXTURE="+dir,
@@ -210,6 +226,21 @@ func TestInstallReplacesRestartsAndRecovers(t *testing.T) {
 			}
 			if _, err := os.Stat(target + ".old"); !os.IsNotExist(err) {
 				t.Fatalf("backup not removed: %v", err)
+			}
+			bridge, err := os.ReadFile(bridgeTarget)
+			wantBridge := "old bridge"
+			if mode == "healthy" {
+				wantBridge = "new bridge"
+			}
+			if mode == "broken" {
+				if !os.IsNotExist(err) {
+					t.Fatalf("rollback did not remove newly installed bridge: %v", err)
+				}
+			} else if err != nil || string(bridge) != wantBridge {
+				t.Fatalf("bridge = %q, want %q: %v", bridge, wantBridge, err)
+			}
+			if _, err := os.Stat(bridgeTarget + ".old"); !os.IsNotExist(err) {
+				t.Fatalf("bridge backup not removed: %v", err)
 			}
 			leftovers, _ := filepath.Glob(filepath.Join(dir, ".wb2api-*"))
 			if len(leftovers) != 0 {

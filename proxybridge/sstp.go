@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -59,7 +60,7 @@ func (c config) startSSTP(ctx context.Context, cancel context.CancelFunc) (dialF
 		// dialer() attaches systemResolver: net.DefaultResolver is
 		// hijacked by yuhaiin's netapi package (see dns.go), and the
 		// carrier address may be a hostname.
-		raw, err := dialer().DialContext(dialCtx, "tcp", net.JoinHostPort(c.Server, strconv.Itoa(c.Port)))
+		raw, err := c.serverDialer().DialContext(dialCtx, "tcp", net.JoinHostPort(c.Server, strconv.Itoa(c.Port)))
 		if err != nil {
 			return nil, err
 		}
@@ -82,6 +83,14 @@ func (c config) startSSTP(ctx context.Context, cancel context.CancelFunc) (dialF
 			carrier.Close()
 		}
 		packets.Close()
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) {
+			return nil, nil, errors.New("server_dns_failed")
+		}
+		var certErr *tls.CertificateVerificationError
+		if errors.As(err, &certErr) {
+			return nil, nil, errors.New("server_tls_failed_check_ca_sni")
+		}
 		// Auth refusal must win over the deadline check: a server that
 		// rejects credentials right at the 30s edge would otherwise be
 		// misreported as a timeout and misdirect debugging.
@@ -124,7 +133,7 @@ func (c config) startSSTP(ctx context.Context, cancel context.CancelFunc) (dialF
 		cancel() // Fail closed: the helper exits when the VPN session ends.
 	}()
 	dial := func(ctx context.Context, target string) (net.Conn, error) {
-		conn, err := dialResolved(ctx, target, true, func(ctx context.Context, peer *net.TCPAddr) (net.Conn, error) {
+		conn, err := c.dialResolved(ctx, target, true, func(ctx context.Context, peer *net.TCPAddr) (net.Conn, error) {
 			return network.DialContextTCP(ctx, peer)
 		})
 		if err != nil {

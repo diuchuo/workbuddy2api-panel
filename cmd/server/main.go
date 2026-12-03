@@ -47,7 +47,7 @@ import (
 // appVersion 面板版本，透出到 /panel/api/overview。
 // 本地构建保持 dev。发布构建由 CI 用 -X 注入上海时间（2026.9.26.711），不跟上游 1.x。
 var appVersion = "dev"
-var appRepository = "misakano7545/workbuddy2api-panel"
+var appRepository = "diuchuo/workbuddy2api-panel"
 
 // insecureKeyWarning 空 api_key = 完全不鉴权（httpauth.VerifyBearer 对空 key 恒放
 // 行），样例占位符 test_key = 人尽皆知的弱密钥；叠加非回环监听（显式配成
@@ -261,6 +261,7 @@ func main() {
 		log.Fatalf("proxy pool: %v", err)
 	}
 	defer proxies.Close()
+	proxies.SetBridgeDNSServers(cfg.DNSServers)
 	proxies.SetTLSOver(up.TLSOver) // 经代理的 HTTPS 与直连同一指纹、同一请求头顺序
 	// 出口画像（国家 / 住宅或机房 / ISP）：缺省关闭，打开后随健康探测经该代理顺手查，不参与选号。
 	proxies.SetExitLookup(cfg.Features.ProxyExitLookup)
@@ -516,6 +517,7 @@ func main() {
 	log.Printf("[credithist] 积分历史已启用: %s", stateSibling(cfg.StateFile, "credit-history.json"))
 
 	updateManager := updater.New(appVersion, appRepository, *cfgPath, updateSettingsFrom(cfg))
+	updateManager.RequireProxyBridge()
 	var pn *panel.Panel
 	pn = panel.New(panel.Config{
 		Pool:       p,
@@ -761,7 +763,7 @@ func main() {
 	// 日志看起来像线路坏了、实际上只是还没探。有上限、仍是异步（监听已在此之前 bind）。
 	go func() {
 		probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		proxies.CheckAll(probeCtx)
+		proxies.CheckEnabled(probeCtx)
 		cancel()
 		warmModelRates(ctx, up, p)
 	}()

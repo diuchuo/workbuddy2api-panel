@@ -145,15 +145,23 @@ func stunError(response *stun.Message) error {
 	return fmt.Errorf("%s", response.Type)
 }
 
-// detectTURNMode probes the server once: a success response to an
-// unauthenticated Allocate selects the anonymous dialer; any error response
-// (401/438/300/...) selects the Pion client, which handles the standard
-// credential flow.
-func detectTURNMode(parent context.Context, c config, tlsConfig *tls.Config) (mode string, err error) {
-	// Keep the initial TURN probe within a short, fixed startup budget.
+var errTURNAddressFamily = errors.New("turn_address_family_unsupported")
+
+func detectTURNMode(parent context.Context, c config, tlsConfig *tls.Config) (string, error) {
 	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
 	defer cancel()
-	control, _, err := dialServer(ctx, net.JoinHostPort(c.Server, strconv.Itoa(c.Port)), tlsConfig)
+	mode, err := probeTURNFamily(ctx, c, tlsConfig, true)
+	if errors.Is(err, errTURNAddressFamily) {
+		mode, err = probeTURNFamily(ctx, c, tlsConfig, false)
+	}
+	if cause := parent.Err(); cause != nil {
+		return "", cause
+	}
+	return mode, err
+}
+
+func probeTURNFamily(ctx context.Context, c config, tlsConfig *tls.Config, ipv4 bool) (string, error) {
+	control, _, err := c.dialServer(ctx, net.JoinHostPort(c.Server, strconv.Itoa(c.Port)), tlsConfig)
 	if err != nil {
 		return "", err
 	}
@@ -162,26 +170,13 @@ func detectTURNMode(parent context.Context, c config, tlsConfig *tls.Config) (mo
 	if err != nil {
 		return "", err
 	}
-	defer func() {
-		clear() // probe sockets are not transferred
-		// An internal timeout during best-effort release does not erase the
-		// observed mode, but explicit caller shutdown must not report it as ready.
-		if cause := parent.Err(); cause != nil {
-			mode, err = "", cause
-		}
-	}()
-	// Most open relays are IPv4-only; probe the IPv4 family first and fall
-	// back to the Pion client whenever the server answers with an error.
-	response, err := rawSTUNTransaction(control, allocateRequest(true))
+	defer clear()
+	response, err := rawSTUNTransaction(control, allocateRequest(ipv4))
 	if err != nil {
 		return "", err
 	}
 	if response.Type.Class == stun.ClassSuccessResponse {
-		// The probe just created a real allocation. Closing the TCP control
-		// connection releases it on RFC-compliant servers; an explicit
-		// deallocation (RFC 5766 section 7.3: Refresh with LIFETIME 0) also
-		// covers servers that keep relayed ports reserved until expiry.
-		// Best effort: the mode decision does not depend on it.
+		// Best effort: release the probe allocation before using the relay.
 		release := stun.MustBuild(
 			stun.TransactionID,
 			stun.NewType(stun.MethodRefresh, stun.ClassRequest),
@@ -191,7 +186,30 @@ func detectTURNMode(parent context.Context, c config, tlsConfig *tls.Config) (mo
 		_, _ = rawSTUNTransaction(control, release)
 		return "anonymous", nil
 	}
-	return "pion", nil
+	var code stun.ErrorCodeAttribute
+	if response.Type.Class == stun.ClassErrorResponse && code.GetFrom(response) == nil {
+		switch code.Code {
+		case stun.CodeUnauthorized, stun.CodeStaleNonce, 441: // Wrong Credentials
+			return "pion", nil
+		case 440: // Address Family Not Supported
+			return "", errTURNAddressFamily
+		case 442: // Unsupported Transport Protocol
+			return "", errors.New("turn_tcp_unsupported")
+		case 486, 508: // Allocation Quota Reached, Insufficient Capacity
+			return "", errors.New("turn_allocation_unavailable")
+		}
+	}
+	return "", errors.New("turn_probe_failed_check_server")
+}
+
+func turnStartupError(err error) error {
+	switch err.Error() {
+	case "turn_address_family_unsupported", "turn_tcp_unsupported", "turn_allocation_unavailable",
+		"server_tls_failed_check_ca_sni", "server_dns_failed":
+		return err
+	default:
+		return errors.New("turn_probe_failed_check_server")
+	}
 }
 
 type rawAllocation struct {
@@ -294,7 +312,7 @@ func (a *rawAllocation) startRefresh(grantedAt time.Time, kill func()) {
 // connection, then plain relayed bytes.
 func (c config) dialTURNAnonymous(ctx context.Context, peer *net.TCPAddr, tlsConfig *tls.Config) (_ net.Conn, err error) {
 	serverAddr := net.JoinHostPort(c.Server, strconv.Itoa(c.Port))
-	control, _, err := dialServer(ctx, serverAddr, tlsConfig)
+	control, _, err := c.dialServer(ctx, serverAddr, tlsConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -374,7 +392,7 @@ func (c config) dialTURNAnonymous(ctx context.Context, peer *net.TCPAddr, tlsCon
 
 	// RFC 6062 requires the same server transport address for both
 	// connections, exactly like the Pion path.
-	data, tcpData, err := dialServer(ctx, control.RemoteAddr().String(), tlsConfig)
+	data, tcpData, err := c.dialServer(ctx, control.RemoteAddr().String(), tlsConfig)
 	if err != nil {
 		return nil, err
 	}

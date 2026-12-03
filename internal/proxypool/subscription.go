@@ -467,7 +467,10 @@ func clashEntryToSubEntry(line int, name string, m map[string]string) SubEntry {
 		e.Reason = unsupportedReason(kind)
 		return e
 	}
-	if _, ok := supportedProxySchemes[kind]; !ok && bridgePort(kind) == "" {
+	if bridgePort(kind) != "" {
+		return bridgeClashEntry(e, m)
+	}
+	if _, ok := supportedProxySchemes[kind]; !ok {
 		e.Reason = "未知的代理类型 " + kind + "（本网关不支持该协议）"
 		return e
 	}
@@ -488,8 +491,6 @@ func clashEntryToSubEntry(line int, name string, m map[string]string) SubEntry {
 		switch kind {
 		case "http":
 			scheme = "https"
-		case "turn":
-			scheme = "turns"
 		case "socks5", "socks5h":
 			e.Unsupported = true
 			e.Reason = kind + " over TLS 不由本网关解析（传输层只支持明文 socks5）"

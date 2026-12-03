@@ -148,8 +148,9 @@ type Manager struct {
 	lastCheck   time.Time
 	lastAutoDay string
 	// autoRetryAt 自动更新失败后的下一次可尝试时刻（见 autoRetryDelay）。
-	autoRetryAt time.Time
-	restarting  func()
+	autoRetryAt        time.Time
+	restarting         func()
+	requireProxyBridge bool
 }
 
 // New creates an updater for a standalone process. An empty repository falls back
@@ -419,6 +420,7 @@ func (m *Manager) Install(ctx context.Context) (err error) {
 		return errors.New("更新重启回调未配置")
 	}
 	m.status.Installing = true
+	requireBridge := m.requireProxyBridge
 	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
@@ -487,6 +489,17 @@ func (m *Manager) Install(ctx context.Context) (err error) {
 		}
 	}
 
+	bridgeStagePath, err := stageProxyBridge(archivePath, dir, requireBridge)
+	if err != nil {
+		os.Remove(stagePath)
+		return err
+	}
+	defer func() {
+		if err != nil && bridgeStagePath != "" {
+			os.Remove(bridgeStagePath)
+		}
+	}()
+
 	helperFile, err := os.CreateTemp(dir, ".wb2api-updater-*"+filepath.Ext(expectedBinary))
 	if err != nil {
 		os.Remove(stagePath)
@@ -523,7 +536,11 @@ func (m *Manager) Install(ctx context.Context) (err error) {
 		os.Remove(stagePath)
 		return err
 	}
-	if err := launchUpdateHelper(helperPath, selfUpdateArg, strconv.Itoa(os.Getpid()), stagePath, m.executable, cwd, string(originalArgs)); err != nil {
+	args := []string{selfUpdateArg, strconv.Itoa(os.Getpid()), stagePath, m.executable, cwd, string(originalArgs)}
+	if bridgeStagePath != "" {
+		args = append(args, bridgeStagePath)
+	}
+	if err := launchUpdateHelper(helperPath, args...); err != nil {
 		os.Remove(helperPath)
 		os.Remove(stagePath)
 		return fmt.Errorf("启动更新进程: %w", err)
@@ -731,6 +748,14 @@ func HandleSelfUpdate(args []string) (handled bool, err error) {
 	if err := validateHelperPath(targetPath, ""); err != nil {
 		return true, err
 	}
+	bridgeStagePath := ""
+	if len(args) > 7 {
+		bridgeStagePath = args[7]
+		if err := validateHelperPath(bridgeStagePath, proxyBridgeStagePrefix); err != nil {
+			return true, err
+		}
+		defer os.Remove(bridgeStagePath)
+	}
 	// 失败路径不再残留 stage：成功替换后显式移除，其余任何退出路径由 defer 兜底。
 	replaced := false
 	defer func() {
@@ -771,7 +796,7 @@ func HandleSelfUpdate(args []string) (handled bool, err error) {
 		cleanupHelper()
 		return errors.Join(reason, restartErr)
 	}
-	restore, cleanup, err := replaceBinaryWithRollback(stagePath, targetPath)
+	restore, cleanup, err := replaceUpdateBinaries(stagePath, targetPath, bridgeStagePath)
 	if err != nil {
 		return true, replaceFailed(fmt.Errorf("替换程序文件: %w", err))
 	}
@@ -1012,7 +1037,7 @@ func extractBinary(archivePath, stagePath, expectedName string) error {
 		}
 		return nil
 	}
-	return fmt.Errorf("更新压缩包中未找到 %s", expectedName)
+	return missingUpdateBinary{expectedName}
 }
 
 func copyFile(srcPath, dstPath string) error {

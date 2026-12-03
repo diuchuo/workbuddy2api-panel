@@ -14,14 +14,20 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/net/proxy"
 )
 
-const bridgeStartupTimeout = 35 * time.Second
+const (
+	bridgeStartupTimeout             = 35 * time.Second
+	bridgeWireVersion                = 2
+	errBridgeBusy        bridgeError = "proxy bridge is busy"
+)
 
 type bridgeError string
 
@@ -30,17 +36,19 @@ func (e bridgeError) Error() string { return string(e) }
 // This JSON is sent over the child's stdin. Keeping it open ties the child to
 // the parent even if the server is terminated without running its defers.
 type bridgeConfig struct {
-	Scheme     string `json:"scheme"`
-	Server     string `json:"server"`
-	Port       int    `json:"server_port"`
-	Username   string `json:"username"`
-	Password   string `json:"password"`
-	ServerName string `json:"tls_server_name"`
-	CAFile     string `json:"ca_file"`
-	Insecure   bool   `json:"insecure"`
-	Realm      string `json:"realm"`
-	MTU        int    `json:"mtu"`
-	SOCKSToken string `json:"socks_token"`
+	Scheme     string   `json:"scheme"`
+	Server     string   `json:"server"`
+	Port       int      `json:"server_port"`
+	Username   string   `json:"username"`
+	Password   string   `json:"password"`
+	ServerName string   `json:"tls_server_name"`
+	CAFile     string   `json:"ca_file"`
+	Insecure   bool     `json:"insecure"`
+	Realm      string   `json:"realm"`
+	MTU        int      `json:"mtu"`
+	SOCKSToken string   `json:"socks_token"`
+	Version    int      `json:"version,omitempty"`
+	DNSServers []string `json:"dns_servers,omitempty"`
 }
 
 type bridgeRoute struct {
@@ -61,15 +69,59 @@ type bridgeProcess struct {
 	err   error
 }
 
+// SetBridgeDNSServers supplies the same startup resolver configuration to child processes.
+func (m *Manager) SetBridgeDNSServers(servers []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if slices.Equal(m.bridgeDNS, servers) {
+		return
+	}
+	m.bridgeDNS = slices.Clone(servers)
+	for id := range m.bridges {
+		m.resetLocked(id)
+	}
+}
+
+func (m *Manager) newBridgeRouteLocked(u *url.URL) *bridgeRoute {
+	cfg := bridgeConfigFromURL(u)
+	cfg.DNSServers = m.bridgeDNS
+	return &bridgeRoute{config: cfg, dialer: m.dialer}
+}
+
+func (m *Manager) probeTransportLocked(n node) (*http.Transport, func(), error) {
+	scheme, _, _ := strings.Cut(n.URL, ":")
+	if n.Enabled || bridgePort(scheme) == "" {
+		// 健康探测用空 poolKey：探测不携带账号凭据，不需要按账号分池。
+		tr, err := m.transportLocked(n, "")
+		return tr, nil, err
+	}
+	var route *bridgeRoute
+	tr, err := m.newTransportLocked(n, func(tr *http.Transport, _ string, u *url.URL, tlsOver TLSOverFunc) {
+		route = m.newBridgeRouteLocked(u)
+		route.setTransport(tr, tlsOver)
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return tr, func() {
+		route.retire()
+		tr.CloseIdleConnections()
+	}, nil
+}
+
 func (m *Manager) setBridgeTransportLocked(tr *http.Transport, id string, u *url.URL, tlsOver TLSOverFunc) {
 	if m.bridges == nil {
 		m.bridges = make(map[string]*bridgeRoute)
 	}
 	route := m.bridges[id]
 	if route == nil {
-		route = &bridgeRoute{config: bridgeConfigFromURL(u), dialer: m.dialer}
+		route = m.newBridgeRouteLocked(u)
 		m.bridges[id] = route
 	}
+	route.setTransport(tr, tlsOver)
+}
+
+func (route *bridgeRoute) setTransport(tr *http.Transport, tlsOver TLSOverFunc) {
 	tr.DialContext = route.dialContext
 	tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		raw, err := route.dialContext(ctx, network, addr)
@@ -205,6 +257,7 @@ func startBridge(ctx context.Context, cfg bridgeConfig, dialer *net.Dialer) (*ex
 		return nil, nil, bridgeError("proxy bridge credentials could not be generated")
 	}
 	cfg.SOCKSToken = hex.EncodeToString(token[:])
+	cfg.Version = bridgeWireVersion
 	payload, err := json.Marshal(cfg)
 	if err != nil || len(payload) >= 65536 {
 		return nil, nil, bridgeError("proxy bridge configuration is too large")
@@ -243,8 +296,9 @@ func startBridge(ctx context.Context, cfg bridgeConfig, dialer *net.Dialer) (*ex
 		return cmd, nil, bridgeError("proxy bridge startup timed out")
 	case line := <-reply:
 		var result struct {
-			Port  int    `json:"port"`
-			Error string `json:"error"`
+			Port    int    `json:"port"`
+			Version int    `json:"version"`
+			Error   string `json:"error"`
 		}
 		if json.Unmarshal([]byte(line), &result) != nil {
 			return cmd, nil, bridgeError("proxy bridge exited before it was ready")
@@ -256,6 +310,12 @@ func startBridge(ctx context.Context, cfg bridgeConfig, dialer *net.Dialer) (*ex
 			return cmd, nil, bridgeError("proxy bridge returned an invalid port")
 		}
 		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(result.Port))
+		switch {
+		case result.Version == bridgeWireVersion:
+			return cmd, bridgeIPCDialer{addr: addr, token: cfg.SOCKSToken, dialer: dialer}, nil
+		case result.Version != 0 || len(cfg.DNSServers) > 0:
+			return cmd, nil, bridgeError("proxy bridge version is incompatible; install the matching companion")
+		}
 		auth := &proxy.Auth{User: "wb2api", Password: cfg.SOCKSToken}
 		dial, err := proxy.SOCKS5("tcp", addr, auth, dialer)
 		if err != nil {
@@ -271,6 +331,16 @@ func bridgeStartupError(code string) bridgeError {
 		return "TURN relay probe failed"
 	case "turn_credentials_required":
 		return "TURN relay requires credentials"
+	case "turn_address_family_unsupported":
+		return "TURN relay does not support the requested address family"
+	case "turn_tcp_unsupported":
+		return "TURN relay does not support RFC 6062 TCP"
+	case "turn_allocation_unavailable":
+		return "TURN relay allocation is temporarily unavailable"
+	case "server_dns_failed":
+		return "proxy server DNS lookup failed"
+	case "server_tls_failed_check_ca_sni":
+		return "proxy server TLS verification or handshake failed (check CA and SNI)"
 	case "sstp_auth_failed_requires_mschapv2":
 		return "SSTP authentication failed (MS-CHAPv2 required)"
 	case "sstp_handshake_timeout":

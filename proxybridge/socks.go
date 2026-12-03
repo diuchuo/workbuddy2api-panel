@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/subtle"
 	"errors"
@@ -30,19 +31,32 @@ func isTransientAcceptError(err error) bool {
 }
 
 func serveSOCKS(ctx context.Context, listener net.Listener, dial dialFunc, token string) error {
+	return serveBridge(ctx, listener, func(ctx context.Context, conn net.Conn, busy bool) {
+		if busy {
+			refuseOverloaded(conn, token)
+		} else {
+			handleSOCKS(ctx, conn, dial, token)
+		}
+	})
+}
+
+func serveBridge(ctx context.Context, listener net.Listener, handle func(context.Context, net.Conn, bool)) error {
 	ctx, cancel := context.WithCancel(ctx)
-	var workers sync.WaitGroup
-	defer func() { cancel(); listener.Close(); workers.Wait() }()
+	var workers, refusers sync.WaitGroup
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
-	defer stop()
+	defer func() {
+		cancel()
+		stop()
+		listener.Close()
+		workers.Wait()
+		refusers.Wait()
+	}()
 	slots := make(chan struct{}, 128)
 	// Refusals run on their own bounded pool: answering inline in the
 	// accept loop let one slow client stall the loop (and thus every
 	// other incoming connection) for the full 5-second refusal deadline.
 	// Beyond the pool, saturated connections are dropped without a reply.
 	refusals := make(chan struct{}, 64)
-	var refusers sync.WaitGroup
-	defer refusers.Wait()
 	// ENG-P2-2：瞬时 accept 错误有界退避重试（100ms × 10 次，成功即复位
 	// 计数）；仅持续性错误（listener 真正不可用）才终止进程。
 	transientAccepts := 0
@@ -73,7 +87,7 @@ func serveSOCKS(ctx context.Context, listener net.Listener, dial dialFunc, token
 				defer conn.Close()
 				stop := context.AfterFunc(ctx, func() { conn.Close() })
 				defer stop()
-				handleSOCKS(ctx, conn, dial, token)
+				handle(ctx, conn, false)
 			}()
 		default:
 			// Overloaded: finish enough of the SOCKS exchange to
@@ -87,7 +101,9 @@ func serveSOCKS(ctx context.Context, listener net.Listener, dial dialFunc, token
 					defer refusers.Done()
 					defer func() { <-refusals }()
 					defer conn.Close()
-					refuseOverloaded(conn, token)
+					stop := context.AfterFunc(ctx, func() { conn.Close() })
+					defer stop()
+					handle(ctx, conn, true)
 				}()
 			default:
 				conn.Close()
@@ -219,9 +235,9 @@ func handleSOCKS(ctx context.Context, conn net.Conn, dial dialFunc, token string
 	if _, err := io.ReadFull(conn, port); err != nil {
 		return
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	upstream, err := dial(dialCtx, net.JoinHostPort(host, strconv.Itoa(int(port[0])<<8|int(port[1]))))
-	cancel()
+	reader := bufio.NewReader(conn)
+	upstream, err := dialUntilPeerCloses(ctx, conn, reader, 30*time.Second, dial,
+		net.JoinHostPort(host, strconv.Itoa(int(port[0])<<8|int(port[1]))))
 	if err != nil {
 		diagnostic(err.Error())
 		// ENG-P2-1（2026-11 审查）：握手期设的 30 秒 deadline 从 Accept
@@ -242,5 +258,5 @@ func handleSOCKS(ctx context.Context, conn net.Conn, dial dialFunc, token string
 	}
 	conn.SetDeadline(time.Time{})
 	upstream.SetDeadline(time.Time{})
-	relay(conn, upstream)
+	relay(withBufferedInput(conn, reader), upstream)
 }

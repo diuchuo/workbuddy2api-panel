@@ -162,3 +162,98 @@ func bridgeConfigFromURL(u *url.URL) bridgeConfig {
 	}
 	return cfg
 }
+
+func sameBridgeCredentialScope(old, next *url.URL) bool {
+	if old.Scheme != next.Scheme || old.Host != next.Host || old.User.Username() != next.User.Username() {
+		return false
+	}
+	before, after := old.Query(), next.Query()
+	for _, key := range []string{"sni", "realm", "insecure", "ca"} {
+		if before.Get(key) != after.Get(key) {
+			return false
+		}
+	}
+	return true
+}
+
+func bridgeClashEntry(entry SubEntry, fields map[string]string) SubEntry {
+	scheme := entry.Kind
+	host := strings.TrimSpace(fields["server"])
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	if host == "" {
+		entry.Reason = "缺少 server 字段"
+		return entry
+	}
+	if tls, present := fields["tls"]; present {
+		enabled, err := strconv.ParseBool(tls)
+		if err != nil || (!enabled && scheme != "turn") {
+			entry.Reason = "TLS setting conflicts with the TURN/SSTP protocol"
+			return entry
+		}
+		if enabled && scheme == "turn" {
+			scheme = "turns"
+		}
+	}
+	port := strings.TrimSpace(fields["port"])
+	if port == "" {
+		port = bridgePort(scheme)
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		entry.Reason = "proxy port must be 1-65535"
+		return entry
+	}
+	u := &url.URL{Scheme: scheme, Host: net.JoinHostPort(host, strconv.Itoa(n))}
+	if fields["username"] != "" || fields["password"] != "" {
+		u.User = url.UserPassword(fields["username"], fields["password"])
+	}
+	q, err := bridgeClashOptions(fields)
+	if err != nil {
+		entry.Reason = err.Error()
+		return entry
+	}
+	u.RawQuery = q.Encode()
+	u, err = parseURL(u.String())
+	if err == nil {
+		err = validateBridgeCredentials(u)
+	}
+	if err != nil {
+		entry.Reason = err.Error()
+		return entry
+	}
+	entry.URL, entry.Kind = u.String(), u.Scheme
+	return entry
+}
+
+func bridgeClashOptions(fields map[string]string) (url.Values, error) {
+	query := url.Values{}
+	for key, value := range fields {
+		switch key {
+		case "type", "name", "server", "port", "username", "password", "tls":
+			continue
+		case "servername":
+			key = "sni"
+		case "skip-cert-verify":
+			key = "insecure"
+		case "udp":
+			if enabled, err := strconv.ParseBool(value); err != nil || enabled {
+				return nil, errors.New("TURN/SSTP proxy requires TCP")
+			}
+			continue
+		case "sni", "transport", "realm", "mtu", "ca", "insecure":
+		default:
+			return nil, errors.New("unsupported TURN/SSTP subscription option")
+		}
+		if key == "insecure" {
+			insecure, err := strconv.ParseBool(value)
+			if err != nil {
+				return nil, errors.New("insecure must be true or false")
+			}
+			value = strconv.FormatBool(insecure)
+		}
+		query.Add(key, value)
+	}
+	return query, nil
+}

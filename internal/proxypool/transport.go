@@ -55,6 +55,14 @@ func (m *Manager) transportLocked(n node, poolKey string) (*http.Transport, erro
 	if tr := m.transports[k]; tr != nil {
 		return tr, nil
 	}
+	tr, err := m.newTransportLocked(n, m.setBridgeTransportLocked)
+	if err == nil {
+		m.transports[k] = tr
+	}
+	return tr, err
+}
+
+func (m *Manager) newTransportLocked(n node, setBridge func(*http.Transport, string, *url.URL, TLSOverFunc)) (*http.Transport, error) {
 	u, err := parseURL(n.URL)
 	if err != nil {
 		return nil, err
@@ -114,7 +122,7 @@ func (m *Manager) transportLocked(n node, poolKey string) (*http.Transport, erro
 			return handshake(ctx, raw, addr)
 		}
 	} else if bridgePort(u.Scheme) != "" {
-		m.setBridgeTransportLocked(tr, n.ID, u, handshake)
+		setBridge(tr, n.ID, u, handshake)
 	} else {
 		var auth *proxy.Auth
 		if u.User != nil {
@@ -163,7 +171,6 @@ func (m *Manager) transportLocked(n node, poolKey string) (*http.Transport, erro
 			return handshake(ctx, raw, addr) // 握手用原始主机名（socks5 在隧道里已就地解析成 IP）
 		}
 	}
-	m.transports[k] = tr
 	return tr, nil
 }
 
@@ -293,7 +300,7 @@ func doVia(client *http.Client, req *http.Request, n node, tr *http.Transport) (
 		} else if errors.Is(err, errProxyAuth) {
 			reason = "proxy authentication failed"
 		}
-		if !errors.Is(err, context.Canceled) {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, errBridgeBusy) {
 			// 调用方自己取消不说明代理有问题，不清节点上别的请求能复用的空闲连接。
 			tr.CloseIdleConnections()
 		}
@@ -363,8 +370,9 @@ func (m *Manager) Probe(ctx context.Context, id string) error {
 		m.mu.Unlock()
 		return ErrNotFound
 	}
-	// 健康探测用空 poolKey：探测不携带账号凭据，不需要按账号分池。
-	tr, err := m.transportLocked(*found, "")
+	// 健康探测用空 poolKey：探测不携带账号凭据，不需要按账号分池
+	// （见 probeTransportLocked 里对 transportLocked(n, "") 的委托）。
+	tr, cleanup, err := m.probeTransportLocked(*found)
 	if err != nil {
 		m.mu.Unlock()
 		return err
@@ -374,7 +382,7 @@ func (m *Manager) Probe(ctx context.Context, id string) error {
 	m.checking[id] = true
 	delete(m.requested, id)
 	h := m.health[id]
-	h.attemptedAt = time.Now()
+	h.attemptedAt, h.retryAt = time.Now(), time.Time{}
 	m.health[id] = h
 	m.mu.Unlock()
 
@@ -396,14 +404,14 @@ func (m *Manager) Probe(ctx context.Context, id string) error {
 			message = "health endpoint returned HTTP " + strconv.Itoa(resp.StatusCode)
 		}
 	}
-	// 出口画像顺手刷新（过期才查，见 intel.go）。放在测速之后，且失败不影响健康判定：
-	// 一个查不到归属的代理照样能跑流量。用父 ctx 而不是 checkCtx——探测已经快把
-	// 那个超时用完了。
 	elapsed := time.Since(start)
 	// 出口画像顺手刷新（过期才查，见 intel.go）：还没打开、或这次探测本身就失败，都不查。
 	var intel ExitInfo
 	if lookupExit && message == "" {
 		intel = fetchExitInfo(ctx, tr) // 经该节点自己的 transport：查到的才是这个节点的出口
+	}
+	if cleanup != nil {
+		cleanup()
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -415,7 +423,9 @@ func (m *Manager) Probe(ctx context.Context, id string) error {
 	m.setExitLocked(id, intel)
 	h = m.health[id]
 	h.checkedAt, h.latencyMS, h.lastError = time.Now(), elapsed.Milliseconds(), message
-	if message == "" {
+	if errors.Is(checkErr, errBridgeBusy) {
+		h.retryAt = time.Now().Add(time.Duration(min(settings.IntervalSeconds, 5)) * time.Second)
+	} else if message == "" {
 		h.failures = 0
 		h.successes++
 		if h.status != "unhealthy" || h.successes >= settings.SuccessThreshold {
@@ -435,6 +445,15 @@ func (m *Manager) Probe(ctx context.Context, id string) error {
 
 // CheckAll shares the global eight-probe bound with the periodic checker.
 func (m *Manager) CheckAll(ctx context.Context) {
+	m.checkAll(ctx, false)
+}
+
+// CheckEnabled warms the routes eligible to serve traffic.
+func (m *Manager) CheckEnabled(ctx context.Context) {
+	m.checkAll(ctx, true)
+}
+
+func (m *Manager) checkAll(ctx context.Context, enabledOnly bool) {
 	s := m.Snapshot()
 	jobs := make(chan string)
 	var wg sync.WaitGroup
@@ -448,6 +467,9 @@ func (m *Manager) CheckAll(ctx context.Context) {
 		}()
 	}
 	for _, n := range s.Proxies {
+		if enabledOnly && !n.Enabled {
+			continue
+		}
 		select {
 		case jobs <- n.ID:
 		case <-ctx.Done():
@@ -479,8 +501,15 @@ func (m *Manager) Run(ctx context.Context) {
 	for {
 		m.mu.Lock()
 		var due []string
+		now := time.Now()
+		interval := time.Duration(m.data.Settings.IntervalSeconds) * time.Second
 		for _, n := range m.data.Nodes {
-			if !m.checking[n.ID] && (m.requested[n.ID] || (n.Enabled && time.Since(m.health[n.ID].attemptedAt) >= time.Duration(m.data.Settings.IntervalSeconds)*time.Second)) {
+			h := m.health[n.ID]
+			next := h.retryAt
+			if next.IsZero() {
+				next = h.attemptedAt.Add(interval)
+			}
+			if !m.checking[n.ID] && (m.requested[n.ID] || (n.Enabled && !now.Before(next))) {
 				due = append(due, n.ID)
 			}
 		}

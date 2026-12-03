@@ -111,7 +111,7 @@ func sstpEchoPeer(t *testing.T, cfg config) string {
 		Username: username, Password: cfg.Password, TUNName: name, SkipVerify: cfg.Insecure,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			conn, err := dialer().DialContext(ctx, "tcp", net.JoinHostPort(cfg.Server, strconv.Itoa(cfg.Port)))
+			conn, err := cfg.serverDialer().DialContext(ctx, "tcp", net.JoinHostPort(cfg.Server, strconv.Itoa(cfg.Port)))
 			if err == nil {
 				conn.SetDeadline(time.Now().Add(10 * time.Second))
 				carrier = conn

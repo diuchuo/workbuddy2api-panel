@@ -29,7 +29,7 @@ jobs:
         run: go test ./...
 
       - name: test proxy bridge
-        run: GOTOOLCHAIN=auto go -C proxybridge test ./...
+        run: GOTOOLCHAIN=auto go -C proxybridge test -race ./...
 
       # 出站头与官方真机夹具对拍（默认跳过，CI 显式开启作门禁）。
       # 夹具是 WorkBuddy 桌面端真机抓包原文；头名/大小写/值漂移都会红（UA 与 X-IDE-Version 的版本号只比形态）。
@@ -70,7 +70,7 @@ jobs:
               bridge="$bridge.exe"
             fi
             for arch in amd64 arm64; do
-              ldflags="-s -w -X main.appVersion=${VERSION}"
+              ldflags="-s -w -X main.appVersion=${VERSION} -X main.appRepository=${GITHUB_REPOSITORY}"
               # Windows 用 GUI 子系统构建：双击 exe 不再先弹一个 cmd 窗口。
               if [ "$os" = windows ]; then ldflags="$ldflags -H=windowsgui"; fi
               CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \

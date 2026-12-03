@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/pion/logging"
+	"github.com/pion/stun/v4"
 	"github.com/pion/transport/v5/stdnet"
 	"github.com/pion/turn/v5"
 )
@@ -56,11 +57,15 @@ func (c config) tlsConfig() (*tls.Config, error) {
 	return cfg, nil
 }
 
-func dialServer(ctx context.Context, address string, cfg *tls.Config) (net.Conn, *net.TCPConn, error) {
+func (c config) dialServer(ctx context.Context, address string, cfg *tls.Config) (net.Conn, *net.TCPConn, error) {
 	// dialer() attaches systemResolver: the server address may be a
 	// hostname, and net.DefaultResolver is hijacked by yuhaiin (dns.go).
-	raw, err := dialer().DialContext(ctx, "tcp", address)
+	raw, err := c.serverDialer().DialContext(ctx, "tcp", address)
 	if err != nil {
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) {
+			return nil, nil, errors.New("server_dns_failed")
+		}
 		return nil, nil, errors.New("server_connect_failed")
 	}
 	// ENG-P3-2（2026-11 审查）：comma-ok 断言——若未来 dialer 返回包装
@@ -83,7 +88,7 @@ func dialServer(ctx context.Context, address string, cfg *tls.Config) (net.Conn,
 }
 
 func (c config) dialTURN(ctx context.Context, peer *net.TCPAddr, tlsConfig *tls.Config) (net.Conn, error) {
-	control, _, err := dialServer(ctx, net.JoinHostPort(c.Server, strconv.Itoa(c.Port)), tlsConfig)
+	control, _, err := c.dialServer(ctx, net.JoinHostPort(c.Server, strconv.Itoa(c.Port)), tlsConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +124,11 @@ func (c config) dialTURN(ctx context.Context, peer *net.TCPAddr, tlsConfig *tls.
 	}
 	allocation, err := client.AllocateTCPWithContext(ctx)
 	if err != nil {
-		return nil, errors.New("turn_allocate_failed_check_credentials_and_rfc6062")
+		var turnErr *stun.TurnError
+		if errors.As(err, &turnErr) && (turnErr.ErrorCodeAttr.Code == stun.CodeUnauthorized || turnErr.ErrorCodeAttr.Code == 441) {
+			return nil, errors.New("turn_auth_failed")
+		}
+		return nil, protocolError{"turn_allocate_failed_check_credentials_and_rfc6062", err}
 	}
 	defer func() {
 		if !success {
@@ -127,7 +136,7 @@ func (c config) dialTURN(ctx context.Context, peer *net.TCPAddr, tlsConfig *tls.
 		}
 	}()
 	// RFC 6062 requires the same server transport address for both connections.
-	data, tcp, err := dialServer(ctx, control.RemoteAddr().String(), tlsConfig)
+	data, tcp, err := c.dialServer(ctx, control.RemoteAddr().String(), tlsConfig)
 	if err != nil {
 		return nil, err
 	}
