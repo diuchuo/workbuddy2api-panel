@@ -1,7 +1,7 @@
 // subscription.go 代理订阅归一化：把「订阅内容」变成可导入的代理 URL（借鉴
 // ardeyouxipianyi/workbuddy2api-hub 的 wb_subbridge.py 的输入侧）。
 //
-// 为什么需要：本网关的传输层只支持 http / https / socks5 三种代理（见 transport.go），
+// 为什么需要：本网关支持的协议有限（见 transport.go），
 // 而订阅给的是 base64 的 ss/vmess/trojan 列表或 Clash YAML。此前唯一的导入入口是
 // 「一行一个 http:// 或 socks5:// URL」，于是订阅拿到手还得手工转一遍。
 //
@@ -36,7 +36,7 @@ type SubEntry struct {
 	Name string
 	// Kind 原始协议名（http / socks5 / ss / vmess / …），报错文案用。
 	Kind string
-	// URL 归一后的代理 URL（http/https/socks5）。空 = 不支持或无法解析。
+	// URL 归一后的代理 URL。空 = 不支持或无法解析。
 	URL string
 	// Unsupported true = 协议**认得出来**，只是本网关的传输层不解析它
 	// （ss / vmess / trojan …）。与「认不出的行」是两件事：前者不是用户写错了，
@@ -108,7 +108,7 @@ func decodeBase64Body(text string) (string, bool) {
 			continue
 		}
 		decoded := string(raw)
-		if strings.Contains(decoded, "://") || strings.Contains(strings.ToLower(decoded), "proxies:") {
+		if strings.Contains(decoded, "://") || strings.Contains(strings.ToLower(decoded), "proxies:") || hasTURNURILine(decoded) {
 			return decoded, true
 		}
 	}
@@ -467,8 +467,8 @@ func clashEntryToSubEntry(line int, name string, m map[string]string) SubEntry {
 		e.Reason = unsupportedReason(kind)
 		return e
 	}
-	if _, ok := supportedProxySchemes[kind]; !ok {
-		e.Reason = "未知的代理类型 " + kind + "（本网关只支持 http/https/socks5）"
+	if _, ok := supportedProxySchemes[kind]; !ok && bridgePort(kind) == "" {
+		e.Reason = "未知的代理类型 " + kind + "（本网关不支持该协议）"
 		return e
 	}
 	host := strings.TrimSpace(m["server"])
@@ -488,6 +488,8 @@ func clashEntryToSubEntry(line int, name string, m map[string]string) SubEntry {
 		switch kind {
 		case "http":
 			scheme = "https"
+		case "turn":
+			scheme = "turns"
 		case "socks5", "socks5h":
 			e.Unsupported = true
 			e.Reason = kind + " over TLS 不由本网关解析（传输层只支持明文 socks5）"
@@ -519,6 +521,9 @@ func parseURILines(text string) ([]SubEntry, error) {
 // parseURILine 归一一行 URI。socks:// 是 socks5 的常见别名，按 socks5 处理；
 // 其余不支持的协议给出具体原因。
 func parseURILine(line int, s string) SubEntry {
+	if entry, matched := bridgeURIEntry(line, s); matched {
+		return entry
+	}
 	scheme := ""
 	if i := strings.Index(s, "://"); i > 0 {
 		scheme = strings.ToLower(s[:i])
@@ -536,7 +541,7 @@ func parseURILine(line int, s string) SubEntry {
 	switch scheme {
 	case "socks", "socks5", "socks5h", "http", "https":
 	default:
-		e.Reason = "未知的协议 " + scheme + "（本网关只支持 http/https/socks5）"
+		e.Reason = "未知的协议 " + scheme + "（本网关不支持该协议）"
 		return e
 	}
 	u, err := url.Parse(s)
@@ -558,6 +563,6 @@ func parseURILine(line int, s string) SubEntry {
 }
 
 func unsupportedReason(kind string) string {
-	return kind + " 协议不由本网关解析（传输层只支持 http/https/socks5）；" +
+	return kind + " 协议不由本网关解析；" +
 		"可在本机另起一个 mihomo 导出 socks5 端口，再把那个 socks5:// 地址导入"
 }

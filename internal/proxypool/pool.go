@@ -159,6 +159,7 @@ type Manager struct {
 	checking   map[string]bool
 	requested  map[string]bool
 	transports map[string]*http.Transport
+	bridges    map[string]*bridgeRoute
 	base       *http.Transport
 	dialer     *net.Dialer
 	tlsOver    TLSOverFunc // 经代理的 HTTPS 用它在隧道上握手（SetTLSOver）；nil = net/http 原生握手
@@ -205,7 +206,7 @@ func New(path string, base *http.Transport, dialer *net.Dialer) (*Manager, error
 	for i := range m.data.Nodes {
 		n := &m.data.Nodes[i]
 		u, err := parseURL(n.URL)
-		if err != nil || n.ID == "" || m.generation[n.ID] != 0 || seen[uString(u)] {
+		if err != nil || validateBridgeCredentials(u) != nil || n.ID == "" || m.generation[n.ID] != 0 || seen[uString(u)] {
 			return nil, errors.New("invalid or duplicate proxy in stored pool")
 		}
 		n.URL = u.String()
@@ -231,15 +232,21 @@ func uString(u *url.URL) string {
 }
 
 func parseURL(raw string) (*url.URL, error) {
+	if u, err := splitBridgeURL(raw); u != nil || err != nil {
+		if err != nil {
+			return nil, err
+		}
+		return normalizeBridgeURL(u)
+	}
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u == nil {
 		return nil, errors.New("invalid proxy URL")
 	}
 	u.Scheme = strings.ToLower(u.Scheme)
-	defaultPort := map[string]string{"http": "80", "https": "443", "socks5": "1080", "socks5h": "1080"}[u.Scheme]
+	defaultPort := supportedProxySchemes[u.Scheme]
 	if defaultPort == "" || u.Hostname() == "" || u.Opaque != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" ||
 		(u.Path != "" && u.Path != "/") || (u.User != nil && u.User.Username() == "") {
-		return nil, errors.New("proxy URL requires http/https/socks5/socks5h, host and optional credentials; paths and queries are unsupported")
+		return nil, errors.New("proxy URL requires a supported protocol, host and optional credentials")
 	}
 	port := u.Port()
 	if port == "" {
@@ -361,6 +368,9 @@ func (m *Manager) Import(text string) ([]ImportResult, error) {
 		}
 		r.Status = "invalid"
 		u, err := parseURL(entry.URL)
+		if err == nil {
+			err = validateBridgeCredentials(u)
+		}
 		if err != nil {
 			r.Error = err.Error()
 		} else if id := seen[u.String()]; id != "" {
@@ -434,6 +444,9 @@ func (m *Manager) Update(id string, in Input) error {
 			}
 			u.User = url.UserPassword(u.User.Username(), in.Password)
 		}
+		if err := validateBridgeCredentials(u); err != nil {
+			return err
+		}
 		for _, other := range d.Nodes {
 			if other.ID != id && other.URL == u.String() {
 				return errors.New("duplicate proxy URL")
@@ -462,6 +475,10 @@ func (m *Manager) Update(id string, in Input) error {
 }
 
 func (m *Manager) resetLocked(id string) {
+	if route := m.bridges[id]; route != nil {
+		delete(m.bridges, id)
+		route.retire()
+	}
 	m.generation[id]++
 	delete(m.health, id)
 	delete(m.exit, id) // 换了地址就是换了出口，旧画像不能留着
@@ -671,6 +688,10 @@ func (m *Manager) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.closed = true
+	for id, route := range m.bridges {
+		delete(m.bridges, id)
+		route.retire()
+	}
 	for _, tr := range m.transports {
 		tr.CloseIdleConnections()
 	}

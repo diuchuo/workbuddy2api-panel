@@ -323,13 +323,16 @@ curl -s http://127.0.0.1:7863/v1/images/strip-watermark   -H "Authorization: Bea
 
 ## 代理池与账号绑定
 
-面板「代理池」支持一行一个批量添加，接受 `http`、`https`、`socks5`、`socks5h` URL，包括用户名密码。空行忽略，重复项跳过，无效行单独报告，其他有效行仍保存。例如：
+面板「代理池」支持一行一个批量添加，接受 `http`、`https`、`socks5`、`socks5h`、`turn`、`turns`、`sstp` URL，包括用户名密码。空行忽略，重复项跳过，无效行单独报告，其他有效行仍保存。例如：
 
 ```text
 http://user:password@127.0.0.1:8080
 https://127.0.0.1:8443
 socks5://user:password@127.0.0.1:1080
 socks5h://127.0.0.1:1081
+turn://relay.example.com
+turns://user:password@relay.example.com:5349
+sstp://user:password@vpn.example.com:443
 ```
 
 账号池每行的代理菜单保存后立即生效：
@@ -348,7 +351,7 @@ socks5h://127.0.0.1:1081
 
 HTTP/HTTPS 使用标准代理传输；`socks5` 在本机解析目标域名，`socks5h` 由代理解析。各节点复用独立连接池，沿用现有 DNS、TLS、响应头超时和流式空闲控制。禁用或删除只关闭空闲连接，在途请求继续完成。
 
-自动测活默认每 60 秒运行，单次超时 10 秒，最多 8 个节点并发。默认检测 `https://www.workbuddy.cn/`，最终响应为 2xx/3xx 即成功。新增节点与重启后的节点先检测，首次成功后进入候选；连续失败 3 次自动禁用，之后连续成功 2 次恢复。面板可修改 URL、间隔、超时与阈值，也可单独或全部检测。手动禁用优先，检测成功仍保持禁用。业务限流、余额不足等响应不影响测活状态。
+自动测活默认每 60 秒运行，单次超时 30 秒，最多 8 个节点并发。默认检测 `https://www.workbuddy.cn/`，最终响应为 2xx/3xx 即成功。新增节点与重启后的节点先检测，首次成功后进入候选；连续失败 3 次自动禁用，之后连续成功 2 次恢复。面板可修改 URL、间隔、超时与阈值，也可单独或全部检测。手动禁用优先，检测成功仍保持禁用。业务限流、余额不足等响应不影响测活状态。
 
 `features.proxy_exit_lookup`（缺省 `false`，热生效）打开后，代理健康探测成功时**经该代理**向 `ip-api.com` 查一次出口画像（出口 IP、国家、住宅或机房、ISP、ASN），每个节点 6 小时内不重查，面板代理行显示出口信息，出口 IP 变化时打一行日志。用于排查「同一机房的多个出口一起被降权」。只做观测，不参与选号；查不到就空着。打开即意味着每个节点定期向这个第三方发一次请求；免费档只有明文 HTTP，代理运营方能看到这次请求。
 
@@ -366,6 +369,19 @@ HTTP/HTTPS 使用标准代理传输；`socks5` 在本机解析目标域名，`so
 | PUT | `/panel/api/accounts/{uid}/proxy` | 保存 `{"mode":"random"}`、`{"mode":"direct"}` 或 `{"mode":"fixed","proxy_id":"..."}` |
 | PUT | `/panel/api/proxies/realm/{realm}` | 同上格式，保存 `cn` / `global` 的分区默认出口 |
 
+### TURN / TURNS / SSTP
+
+- `turn`（默认 3478）和 `turns`（默认 5349，TLS）都需要服务器支持 RFC 6062 TCP 中继。支持账号密码及匿名节点，也可粘贴形如 `turn:relay.example.com?transport=tcp` 的 RFC 7065 地址。高级参数 `realm` 可用于指定认证域。
+- `sstp`（默认 443）需要 MS-CHAPv2 用户名和密码以及 IPv4 地址协商。可用 `mtu=1280` 调整 MTU（576–1400，默认 1400）。使用用户态网络栈，无需系统 TUN、PPP 设备或额外容器权限。
+- `turns` 和 `sstp` 默认验证服务器证书。可用 `sni` 指定证书名称，也可通过 `ca` 指定当前进程可读的 PEM 文件（SSTP 自定义 CA 支持 Linux）。仅在明确接受风险时设置 `insecure=true`。URL 凭据包含保留字符时需做百分号编码，例如 `p%40ss`。
+- 桥接进程按节点启动并复用，使用本机 DNS 和本地带认证的 SOCKS5，仅传输 TCP。选中节点连接失败时按代理池规则报错。
+
+Docker 镜像和发行包都包含 `wb2api-proxy-bridge`。自行编译时，使用 Go 1.27.4 或以上版本在仓库根执行下方命令，将桥接程序放到 `wb2api` 同目录（Windows 文件名加 `.exe`），也可通过环境变量 `WB2A_PROXY_BRIDGE` 指定其路径。 面板自动更新只替换主程序。使用自动更新的原生部署，需要从同版本发行包另行复制桥接程序。
+
+```bash
+go -C proxybridge build -trimpath -o ../wb2api-proxy-bridge .
+```
+
 ### 订阅内容直接导入
 
 除了逐行 URL，同一个输入框也接受**订阅正文**，自动识别三种形态：
@@ -374,7 +390,7 @@ HTTP/HTTPS 使用标准代理传输；`socks5` 在本机解析目标域名，`so
 - 整段 base64 订阅（机场/V2Ray 常见形态）；
 - Clash / mihomo 的 YAML 配置全文（只取 `proxies:` 段，`proxy-groups:` 等一概不看）。
 
-`ss` / `vmess` / `vless` / `trojan` / `hysteria2` / `tuic` 等协议**不由本网关解析**——传输层只支持 `http`/`https`/`socks5`。这些节点不会被静默丢弃：导入结果里单列「不支持 N 个」并逐条给出协议名，可操作的做法是在本机另起一个 mihomo 导出 socks5 端口，再把那个 `socks5://` 地址导入。
+`ss` / `vmess` / `vless` / `trojan` / `hysteria2` / `tuic` 等协议**不由本网关解析**。这些节点不会被静默丢弃：导入结果里单列「不支持 N 个」并逐条给出协议名，可操作的做法是在本机另起一个 mihomo 导出 socks5 端口，再把那个 `socks5://` 地址导入。
 
 网关**不抓取订阅 URL**：面板进程去 GET 任意外部地址是 SSRF 面（内网探测、云元数据端点），需要有独立的域名白名单与出站审计才安全。把订阅内容（或订阅返回的正文）粘进输入框即可。
 

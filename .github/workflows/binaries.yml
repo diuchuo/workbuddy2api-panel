@@ -28,6 +28,9 @@ jobs:
       - name: test
         run: go test ./...
 
+      - name: test proxy bridge
+        run: GOTOOLCHAIN=auto go -C proxybridge test ./...
+
       # 出站头与官方真机夹具对拍（默认跳过，CI 显式开启作门禁）。
       # 夹具是 WorkBuddy 桌面端真机抓包原文；头名/大小写/值漂移都会红（UA 与 X-IDE-Version 的版本号只比形态）。
       # 改夹具必须同时说明抓包依据，否则等于自己给自己放水。
@@ -52,21 +55,29 @@ jobs:
           pack() {
             dir="dist/$1-$2"
             mkdir -p "$dir"
-            cp "$3" "$dir/"
+            cp "$3" "$4" "$dir/"
+            cp proxybridge/LICENSE "$dir/PROXY-BRIDGE-LICENSE.txt"
+            cp proxybridge/NOTICE.txt "$dir/PROXY-BRIDGE-NOTICE.txt"
             cp config.example.json README.md "$dir/"
             python3 -c 'import os,sys,zipfile; n,d=sys.argv[1:]; z=zipfile.ZipFile(n,"w",zipfile.ZIP_DEFLATED); [z.write(os.path.join(d,f), f) for f in os.listdir(d)]; z.close()' \
               "dist/wb2api-panel-${VERSION}-$1-$2.zip" "$dir"
           }
           for os in windows linux darwin; do
             bin=wb2api
-            [ "$os" = windows ] && bin=wb2api.exe
+            bridge=wb2api-proxy-bridge
+            if [ "$os" = windows ]; then
+              bin="$bin.exe"
+              bridge="$bridge.exe"
+            fi
             for arch in amd64 arm64; do
               ldflags="-s -w -X main.appVersion=${VERSION}"
               # Windows 用 GUI 子系统构建：双击 exe 不再先弹一个 cmd 窗口。
               if [ "$os" = windows ]; then ldflags="$ldflags -H=windowsgui"; fi
               CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
                 go build -trimpath -ldflags="$ldflags" -o "$bin" ./cmd/server
-              pack "$os" "$arch" "$bin"
+              CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" GOTOOLCHAIN=auto \
+                go -C proxybridge build -trimpath -ldflags="-s -w" -o "../$bridge" .
+              pack "$os" "$arch" "$bin" "$bridge"
             done
           done
 

@@ -17,6 +17,15 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.appVersion=${APP_VE
  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/login ./cmd/login \
  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/credit ./cmd/credit
 
+FROM golang:1.27.4-alpine AS proxy-bridge
+ARG GOPROXY=https://proxy.golang.org,direct
+ENV GOPROXY=${GOPROXY}
+WORKDIR /src/proxybridge
+COPY proxybridge/go.mod proxybridge/go.sum ./
+RUN go mod download
+COPY proxybridge/ ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/wb2api-proxy-bridge .
+
 FROM alpine:3.20
 # python3：login.sh 的 JSON 解析 / 签到 / 落盘；bash：shell 脚本体。
 RUN apk add --no-cache wget ca-certificates tzdata python3 bash \
@@ -27,6 +36,8 @@ WORKDIR /app
 # 脚本置入 + 去 CRLF（Windows 检出可能性）在切到 app 之前以 root 完成——
 # app 对 root 所有文件无写权限，sed -i 需要写权限。
 COPY --from=build /out/wb2api /app/wb2api
+COPY --from=proxy-bridge /out/wb2api-proxy-bridge /app/wb2api-proxy-bridge
+COPY proxybridge/LICENSE proxybridge/NOTICE.txt /app/licenses/proxybridge/
 COPY --from=build /out/signin_bin /app/signin_bin
 COPY --from=build /out/login /app/login
 COPY --from=build /out/credit /app/credit

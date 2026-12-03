@@ -113,6 +113,8 @@ func (m *Manager) transportLocked(n node, poolKey string) (*http.Transport, erro
 			}
 			return handshake(ctx, raw, addr)
 		}
+	} else if bridgePort(u.Scheme) != "" {
+		m.setBridgeTransportLocked(tr, n.ID, u, handshake)
 	} else {
 		var auth *proxy.Auth
 		if u.User != nil {
@@ -283,7 +285,7 @@ func doVia(client *http.Client, req *http.Request, n node, tr *http.Transport) (
 	selected.Transport = tr
 	resp, err := selected.Do(req)
 	if err != nil {
-		reason := "proxy request failed"
+		reason := bridgeErrorMessage(err, "proxy request failed")
 		if errors.Is(err, context.Canceled) {
 			reason = "request canceled"
 		} else if errors.Is(err, context.DeadlineExceeded) {
@@ -384,7 +386,7 @@ func (m *Manager) Probe(ctx context.Context, id string) error {
 	resp, checkErr := client.Do(req)
 	message := ""
 	if checkErr != nil {
-		message = "proxy connection failed"
+		message = bridgeErrorMessage(checkErr, "proxy connection failed")
 		if errors.Is(checkCtx.Err(), context.DeadlineExceeded) {
 			message = "health check timed out"
 		}

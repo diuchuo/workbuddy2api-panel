@@ -20,6 +20,7 @@ on:
       - "go.sum"
       - "cmd/**"
       - "internal/**"
+      - "proxybridge/**"
       - "scripts/**"
       - "*.sh"
       - "config.example.json"
