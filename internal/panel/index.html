@@ -24,6 +24,12 @@
   --ink: #f1f5f9;
   --ink-2: #94a3b8;
   --ink-3: #64748b;
+  /* 余额趋势的账号身份色板（8 槽，槽 0 复用 --accent）。色相与对比度口径见
+     app.js 的 BH_COLORS 注释——那里是判据，这里只管两套主题各给一份值。
+     两套缺一不可：var() 引用未定义变量会静默回落，六条曲线会画成同一个颜色，
+     控制台连报错都没有（issue #347）。 */
+  --bh-1: #f0e070; --bh-2: #a7fa70; --bh-3: #70fa93; --bh-4: #70e1fa;
+  --bh-5: #9a8cf5; --bh-6: #ee70fa; --bh-7: #fa7097;
   --accent: #60a5fa;
   --accent-ink: #081226;
   --accent-soft: rgba(96, 165, 250, .14);
@@ -53,6 +59,9 @@
   --ink: #0f172a;
   --ink-2: #475569;
   --ink-3: #64748b;
+  /* 同 :root，浅底用 700 系压明度，否则黄绿系在白底上对比度不够。 */
+  --bh-1: #7d7900; --bh-2: #368700; --bh-3: #008a23; --bh-4: #00819e;
+  --bh-5: #1600bf; --bh-6: #af00bf; --bh-7: #bf0036;
   --accent: #2563eb;
   --accent-ink: #ffffff;
   --accent-soft: rgba(37, 99, 235, .095);
@@ -1967,6 +1976,16 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
         </div>
 
         <div class="box">
+          <header><h3>风控连坐暂停</h3><span class="grow"></span><span class="note" id="restrictNote" role="status"></span></header>
+          <div class="pad">
+            <div class="inline">
+              <button type="button" id="btnRestrictRelease">立即解除暂停</button>
+              <span class="hint">11140 连坐暂停期间本域的 chat 请求直接 503；确认这一波已经过去再点此恢复派发。连坐计数与退避倍数会一并归零（下次触发重新从 30 秒起）。</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="box">
           <header><h3>分域配置（国内版 / 国际版）</h3></header>
           <div class="pad">
             <div class="grid2">
@@ -2251,6 +2270,9 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
                 </select>
                 <span class="hint">不带 cn:/global: 前缀的请求走哪个域（issue #320）；只对对话主路径生效，目录里没有该模型的域不会被选中，保存即热生效</span></label>
             </div>
+            <div class="switch"><span class="lb">用量报表归并模型别名</span>
+              <input type="checkbox" name="models_merge_aliases_in_usage"></div>
+            <div class="hint">开启后用量页与模型窗口额度按上面的「模型映射」把客户端名并到真实模型，同一个上游模型不再因为调用名不同分成多行；只改报表口径，不动路由，保存即热生效。</div>
 
             <div class="hr"></div>
             <div class="grid2">
