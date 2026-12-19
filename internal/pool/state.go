@@ -338,11 +338,10 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 	// 每日预算先记：实扣一律计入（跨模型求和），与能否折算单价无关——3D 按次计费
 	// 没有 token 观测，也必须算进当日已用，否则满额判定漏掉整条计费线。
 	p.noteDailySpendLocked(e, credit)
-	if tokens <= 0 {
-		// 单价账本要有 token 才能折算；余额插值扣减也不做（与引入本功能前一致，
-		// 本次只补日耗，不改 3D 的余额口径）。
-		return
-	}
+	// 余额与到期快照扣减：只要有实扣（credit > 0）就执行，不依赖 tokens。
+	// 3D 按次计费没有 token 观测（tokens=0），此前在 tokens<=0 处直接 return 会让
+	// 本地余额与到期桶都停在旧值——今日到期硬路由要等下一轮余额刷新才会换号，
+	// 期间可能继续把请求打到同一账号并消耗其后续批次积分。
 	if credit > 0 {
 		// 小数积分保留（上游 PR #104）：整数 credits 只作对外口径（最近整数），
 		// 亚积分消耗存 creditsRemainder —— 10 次 0.1 扣费不再被四舍五入吞掉。
@@ -357,6 +356,10 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 			}
 		}
 		p.deductExpiryLocked(e, d)
+	}
+	if tokens <= 0 {
+		// 单价账本要有 token 才能折算，仍然跳过 modelCost 写入（日耗/余额/到期桶照记）。
+		return
 	}
 	if e.modelCost == nil {
 		e.modelCost = make(map[string]modelCostEntry)
@@ -766,6 +769,19 @@ func (p *Pool) reserveBlocked(e *entry, modelFree, continuation bool) bool {
 	return t > 0 && e.creditsTotal > 0 && e.credits <= t
 }
 
+// mediaReserveBlocked 报告「扣完本次预估 cost 后余额会跌破保留线」。
+// 与 reserveBlocked 同一阈值口径（uid > 域 > 全局），但按本次成本预判；
+// 0 成本 / 免费档 / 余额未知（creditsTotal==0）/ 保留线 0 一律放行。
+// 只是媒体派发前闸门（图片/视频一次扣 0.27~103 积分），不用于对话选号。
+// 调用方须持锁。
+func (p *Pool) mediaReserveBlocked(e *entry, model string, cost float64) bool {
+	if cost <= 0 || p.modelFreeOf(e, model) {
+		return false
+	}
+	t := p.reserveThresholdFor(e)
+	return t > 0 && e.creditsTotal > 0 && float64(e.credits)-cost < float64(t)
+}
+
 // modelFreeOf 报告 (账号域, 模型) 是否免费档：上游目录倍率数值为 0。
 // 与 floorBlockedForRealmModel 同一查表（modelRateOf，含优惠价折算 effectiveModelRate），
 // 两条保号判据对「收费/免费」的口径必然一致。model 为空 / 目录未覆盖 / 倍率异常 →
@@ -1018,6 +1034,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		ConsecutiveFails:     e.consecutiveFails,
 		DegradeUntil:         e.degradeUntil,
 		InFlight:             int(e.inFlight.Load()),
+		InFlightMax:          p.inFlightLimit(e),
 		BreakerFails:         e.fails,
 		BreakerUntil:         e.breakerUntil,
 	}

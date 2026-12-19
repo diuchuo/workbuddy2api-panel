@@ -34,6 +34,11 @@ func TestConfigExampleIsValid(t *testing.T) {
 	if !c.Features.SanitizeBlacklistFingerprints {
 		t.Error("features.sanitize_blacklist_fingerprints 示例值应为 true")
 	}
+	// features.redact_enabled（issue #378）：默认关闭，示例必须可见（键缺失时无法与零值区分）。
+	if c.Features.RedactEnabled || !strings.Contains(string(raw), `"redact_enabled"`) ||
+		!strings.Contains(string(raw), `"redact_words"`) || !strings.Contains(string(raw), `"redact_allow"`) {
+		t.Error("features.redact_enabled / redact_words / redact_allow 示例应存在且默认关闭")
+	}
 	if c.Pool.ModelFallback == nil {
 		t.Error("pool.model_fallback 示例应存在（空对象即可），否则用户不知道有这张表")
 	}
@@ -59,6 +64,13 @@ func TestConfigExampleIsValid(t *testing.T) {
 	// 示例必须让用户看得到这个开关。
 	if !c.Features.NarrationEnabled {
 		t.Error("features.narration_enabled 示例值应为 true（默认开启）")
+	}
+	// 托管 web_search（issue #396）：默认开，示例里必须看得见这个开关。
+	if !c.Features.HostedWebSearchEnabled {
+		t.Error("features.hosted_web_search_enabled 示例值应为 true（默认开启）")
+	}
+	if !c.Features.ToolOnlyEnabled {
+		t.Error("features.toolonly_enabled 示例值应为 true（默认开启）")
 	}
 	// 加号绑定号池出口默认开：示例里必须看得见，否则用户不知道登录本身也走代理池。
 	if !c.Features.LoginBindProxy {
@@ -101,5 +113,10 @@ func TestConfigExampleIsValid(t *testing.T) {
 	if c.Pool.QuotaScanIntervalMinutes != 360 || c.Pool.QuotaScanBatch != 4 || c.Pool.QuotaScanMaxFails != 3 {
 		t.Errorf("pool.quota_scan_* 示例应为 360 / 4 / 3: %d / %d / %d",
 			c.Pool.QuotaScanIntervalMinutes, c.Pool.QuotaScanBatch, c.Pool.QuotaScanMaxFails)
+	}
+	// 额度池使用率告警（issue #400）：默认关闭，两个键必须在示例里看得见。
+	if c.Alerting.PoolPctThreshold != 0 || !strings.Contains(string(raw), `"pool_pct_threshold"`) ||
+		!strings.Contains(string(raw), `"pool_pct_models"`) {
+		t.Error("alerting.pool_pct_threshold / pool_pct_models 示例应存在且阈值默认 0（关闭）")
 	}
 }

@@ -311,6 +311,10 @@ type Config struct {
 		ModelHeaderTimeoutSeconds map[string]int `json:"model_header_timeout_seconds"`
 		// IdleTimeoutSeconds 聊天 SSE 流中空闲上限（活跃吐数据续命不掐）；<=0 回落默认 300。
 		IdleTimeoutSeconds int `json:"idle_timeout_seconds"`
+		// ModelIdleTimeoutSeconds 按模型/档位覆盖流中空闲上限（秒，1..3600）。键写
+		// "模型" 或 "模型|档位"（如 "deepseek-v4.1-flash|high"），可带 realm: 前缀；
+		// 命中优先于 idle_timeout_seconds。用途：慢思考模型给 600s，快思考压到 120s。
+		ModelIdleTimeoutSeconds map[string]int `json:"model_idle_timeout_seconds"`
 		// ConnPoolPerCredential 按账号凭据隔离出站连接池（默认 true）。
 		// 上游在一条 TCP/TLS 连接上先后看到两个 Authorization 就是跨账号关联线索，
 		// 与「每账号一台设备」的指纹口径冲突。关掉即回落单池（改动前行为）。
@@ -324,9 +328,9 @@ type Config struct {
 		// 默认值已对齐官方 WorkBuddy 桌面形态（三段式），用户仍可配完全自定义值改写。
 		UserAgent string `json:"user_agent"`
 		// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` 与归属头
-		// X-IDE-Version）。空 = 内置默认（对齐官方 CN 5.12.3 / GL 5.11.7 分发包）。
+		// X-IDE-Version）。空 = 内置默认（对齐官方 CN 5.13.1 / GL 5.12.5 分发包）。
 		ClientVersion string `json:"client_version"`
-		// CliVersion 出站 UA 中 `CLI/<ver>` 段的版本。空 = 内置默认（CN 分发包内置 CLI 2.181.0，GL 为 2.176.0）。
+		// CliVersion 出站 UA 中 `CLI/<ver>` 段的版本。空 = 内置默认（CN 分发包内置 CLI 2.185.0，GL 为 2.181.0）。
 		CliVersion string `json:"cli_version"`
 		// ClientName 用量归属头取值（X-Product / X-IDE-Name / X-IDE-Type / X-IDE-Version）。
 		// 空 = 旧行为 X-Product="SaaS" 不设 X-IDE-*；配 "WorkBuddy" 则四头跟随。
@@ -376,6 +380,15 @@ type Config struct {
 		// 默认取 identity：这条规则是为 system 里的身份句设计的，把它套到用户数据上会让
 		// 「原样复述」「文件里的标识符」被静默改写（issue #318）。
 		SanitizeBrandScope string `json:"sanitize_brand_scope"`
+		// RedactEnabled 出站 prompt 双向脱敏（issue #378）：messages 里的 API key / 私钥 /
+		// JWT / Bearer / 口令赋值与自定义词换成 {{KIND_xxxxxxxx}} 发给上游，回复（流式与
+		// 非流式）里的占位符再换回原值；原值只在进程内存里，不落盘不进日志。缺省 false，
+		// 面板保存即热生效。
+		RedactEnabled bool `json:"redact_enabled"`
+		// RedactWords 自定义脱敏词（字面量、区分大小写；少于 2 字符的不生效）。
+		RedactWords []string `json:"redact_words"`
+		// RedactAllow 从不脱敏值（整值精确匹配，命中则原样发给上游）。
+		RedactAllow []string `json:"redact_allow"`
 		// EmbeddingsEnabled 实验特性：OpenAI 兼容嵌入端点 /v1/embeddings 的总开关。
 		// 默认关闭——上游嵌入只注册了 bge-m3 一个模型（1024 维），实际可用性随账号/租户
 		// 而异，且与对话模型是两套注册表，不适合默认敞开。面板保存后经 livecfg 热生效。
@@ -402,6 +415,20 @@ type Config struct {
 		// issue #245 的长会话断写确实靠它；不需要的部署关掉即可，关后行为回到「模型说停
 		// 就停」，同一请求不再多付一次整段 prompt。热生效（livecfg 快照）。
 		NarrationEnabled bool `json:"narration_enabled"`
+
+		// HostedWebSearchEnabled 托管 web_search 的总开关（/v1/responses 的
+		// {"type":"web_search"} 与 /v1/messages 的 web_search_20250305），缺省 true。
+		//
+		// 开着时网关替客户端执行（探测→检索→结果注入），代价是每轮多一次非流式上游
+		// 调用——Codex 默认每轮都声明 web_search，不需要搜索的轮次等于双跑一遍、积分
+		// 翻倍、客户端首字被探测轮整段拖住（issue #396）。关掉后不探测不检索不注入，
+		// 直接按普通对话跑，模型靠自身知识回答。热生效（livecfg 快照，取反成 WebSearchOff）。
+		HostedWebSearchEnabled bool `json:"hosted_web_search_enabled"`
+		// ToolOnlyEnabled 安全续写救援（模型刚看完工具结果只写一句就 stop 时，补发一次
+		// 只采纳 tool_calls 的续写）的总开关，缺省 true，面板/配置保存后经 livecfg 热生效。
+		// 关后行为回到「模型说停就停」；声明了 SendToUser 这类显式外发工具的 Agent 会话
+		// 即使开启也会自动豁免（见 server.bodyDeclaresUserDeliveryTool）。
+		ToolOnlyEnabled bool `json:"toolonly_enabled"`
 
 		// BusyRetry 6020/6021 渠道排队时，先在网关内按上游 retry_after 等一轮再试一次，
 		// 避免把「等 40 秒就好」的排队当成不可重试错误甩给客户端（默认 true）。
@@ -588,6 +615,12 @@ type Config struct {
 		// 不按到期时间排序、与批次金额无关（issue #101 对齐实现口径）。
 		// 关闭后完全不使用到期信息选号。
 		PreferExpiring bool `json:"prefer_expiring"`
+		// ExpiringTodayFirst 今日到期积分优先清仓（硬路由，默认 false，热生效）。
+		// 开启后选号在可用候选里硬选「今日到期批次最早」的账号，把今天即将过期的
+		// 积分先烧掉；该账号今日桶扣完后切下一个今日到期账号，全部烧完后回退既有
+		// 加权/策略路由。硬路由期间临时忽略保留积分/积分保底（允许烧穿）并绕过
+		// 会话粘性；禁用/暂停/冷却/模型规则/在途上限/当日积分预算仍然生效。
+		ExpiringTodayFirst bool `json:"expiring_today_first"`
 		// ExpiringSoon 快过期积分窗口（如 "720h"=30天）：签到/余额刷新时，到期时间在
 		// 此窗口内的批次令账号命中上述加权；窗口开大 → 命中账号变多、
 		// 偏好被稀释。空/0 = 禁用该加权门槛。
@@ -717,6 +750,11 @@ type Config struct {
 		ForTicks            int    `json:"for_ticks"`
 		ClearTicks          int    `json:"clear_ticks"`
 		SendResolve         bool   `json:"send_resolve"`
+		// PoolPctThreshold 额度池使用率告警阈值（issue #400，model_limits 的
+		// pool.pct）；<= 0 = 关闭（默认关：pct 是推算额度，可能长时间 > 1）。
+		PoolPctThreshold float64 `json:"pool_pct_threshold"`
+		// PoolPctModels 逗号分隔模型全名（如 cn:deepseek-v4.1-flash）；空 = 全部行。
+		PoolPctModels string `json:"pool_pct_models"`
 	} `json:"alerting"`
 
 	// Watchdog 上游目录改版监控：定期对 /v1/models 结果取指纹，变了经告警 webhook 通知。
@@ -1015,6 +1053,9 @@ func Default() *Config {
 	c.Features.BusyWaitSeconds = 60
 	// 预告式收尾救援缺省开启（issue #245 的长会话断写靠它）；agent 客户端可关（#273）。
 	c.Features.NarrationEnabled = true
+	// 托管 web_search 缺省开启（Claude Code / Codex 的联网能力靠它）；嫌探测轮太贵的可关（#396）。
+	c.Features.HostedWebSearchEnabled = true
+	c.Features.ToolOnlyEnabled = true
 	// 加号绑定号池出口缺省开启：登录也走代理，落盘后钉成该号的固定绑定。
 	// 显式 false 回到「登录直连」，供出口不支持登录域名的部署（如只放行 workbuddy.cn
 	// 的线路登录 codebuddy.ai 站点会 503）按需关掉。
@@ -1406,9 +1447,22 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_ALERTING_WEBHOOK_URL"); v != "" {
 		c.Alerting.WebhookURL = v
 	}
+	if v := os.Getenv("WB2A_ALERTING_POOL_PCT_THRESHOLD"); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			c.Alerting.PoolPctThreshold = f
+		}
+	}
+	if v := os.Getenv("WB2A_ALERTING_POOL_PCT_MODELS"); v != "" {
+		c.Alerting.PoolPctModels = v
+	}
 	if v := os.Getenv("WB2A_PREFER_EXPIRING"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.Pool.PreferExpiring = b
+		}
+	}
+	if v := os.Getenv("WB2A_EXPIRING_TODAY_FIRST"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.Pool.ExpiringTodayFirst = b
 		}
 	}
 }
@@ -1438,6 +1492,7 @@ func (c *Config) EnvironmentManagedFields() []string {
 		{"WB2A_THINKING_CLIENT_PRIORITY", "thinking.client_priority", "bool"},
 		{"WB2A_THINKING_OVERRIDE_SCOPE", "thinking.override_scope", ""},
 		{"WB2A_EXPIRING_SOON", "pool.expiring_soon", ""}, {"WB2A_PREFER_EXPIRING", "pool.prefer_expiring", "bool"},
+		{"WB2A_EXPIRING_TODAY_FIRST", "pool.expiring_today_first", "bool"},
 		{"WB2A_SCHEDULE_JITTER_MINUTES", "schedule.jitter_minutes", "int"},
 		{"WB2A_SCHEDULE_ACCOUNT_SPREAD_MINUTES", "schedule.account_spread_minutes", "int"},
 		{"WB2A_SCHEDULE_ACCOUNT_SPREAD_MIN_GAP_SECONDS", "schedule.account_spread_min_gap_seconds", "int"},
@@ -1446,6 +1501,8 @@ func (c *Config) EnvironmentManagedFields() []string {
 		{"WB2A_METRICS_ENABLED", "metrics.enabled", "bool"},
 		{"WB2A_BUDGET_DAILY_CREDIT_LIMIT", "budget.daily_credit_limit", "float"},
 		{"WB2A_ALERTING_ENABLED", "alerting.enabled", "bool"}, {"WB2A_ALERTING_WEBHOOK_URL", "alerting.webhook_url", ""},
+		{"WB2A_ALERTING_POOL_PCT_THRESHOLD", "alerting.pool_pct_threshold", "float"},
+		{"WB2A_ALERTING_POOL_PCT_MODELS", "alerting.pool_pct_models", ""},
 	}
 	var out []string
 	for _, field := range fields {
@@ -1515,6 +1572,19 @@ func (c *Config) normalizeModelRoutes() error {
 		}
 	}
 	return nil
+}
+
+func trimRedactList(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func (c *Config) normalize() error {
@@ -1870,6 +1940,17 @@ func (c *Config) normalize() error {
 	if c.Upstream.IdleTimeoutSeconds <= 0 {
 		c.Upstream.IdleTimeoutSeconds = 300
 	}
+	if len(c.Upstream.ModelIdleTimeoutSeconds) > 0 {
+		clean := make(map[string]int, len(c.Upstream.ModelIdleTimeoutSeconds))
+		for k, v := range c.Upstream.ModelIdleTimeoutSeconds {
+			key := strings.ToLower(strings.TrimSpace(k))
+			if key == "" || v <= 0 || v > 3600 {
+				return fmt.Errorf("upstream.model_idle_timeout_seconds[%q]: 须为 1..3600 秒", k)
+			}
+			clean[key] = v
+		}
+		c.Upstream.ModelIdleTimeoutSeconds = clean
+	}
 	if !strings.HasPrefix(c.Listen, ":") && !strings.Contains(c.Listen, ":") {
 		c.Listen = ":" + c.Listen
 	}
@@ -1938,6 +2019,8 @@ func (c *Config) normalize() error {
 			c.Admin.AuditFile = "./data/admin_audit.log"
 		}
 	}
+	c.Features.RedactWords = trimRedactList(c.Features.RedactWords)
+	c.Features.RedactAllow = trimRedactList(c.Features.RedactAllow)
 	switch strings.ToLower(strings.TrimSpace(c.Features.SanitizeBrandScope)) {
 	case "", "all":
 		c.Features.SanitizeBrandScope = "all"
@@ -1999,6 +2082,20 @@ func (c *Config) ModelHeaderTimeoutDurations() map[string]time.Duration {
 	}
 	out := make(map[string]time.Duration, len(c.Upstream.ModelHeaderTimeoutSeconds))
 	for k, v := range c.Upstream.ModelHeaderTimeoutSeconds {
+		if v > 0 {
+			out[k] = time.Duration(v) * time.Second
+		}
+	}
+	return out
+}
+
+// ModelIdleTimeoutDurations 把按模型/档位的空闲秒表转成 duration 表。
+func (c *Config) ModelIdleTimeoutDurations() map[string]time.Duration {
+	if len(c.Upstream.ModelIdleTimeoutSeconds) == 0 {
+		return nil
+	}
+	out := make(map[string]time.Duration, len(c.Upstream.ModelIdleTimeoutSeconds))
+	for k, v := range c.Upstream.ModelIdleTimeoutSeconds {
 		if v > 0 {
 			out[k] = time.Duration(v) * time.Second
 		}
@@ -2110,7 +2207,7 @@ func (c *Config) normalizeAlerting() error {
 	a := &c.Alerting
 	if a.IntervalSeconds < 0 || a.TimeoutSeconds < 0 || a.StartupGraceSeconds < 0 ||
 		a.MinHealthyCN < 0 || a.MinHealthyGlobal < 0 || a.RecoverHealthy < 0 ||
-		a.BreakerThreshold < 0 || a.ForTicks < 0 || a.ClearTicks < 0 {
+		a.BreakerThreshold < 0 || a.ForTicks < 0 || a.ClearTicks < 0 || a.PoolPctThreshold < 0 {
 		return fmt.Errorf("alerting: 数值不得为负")
 	}
 	if a.IntervalSeconds == 0 {

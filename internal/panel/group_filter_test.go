@@ -35,7 +35,12 @@ const ctx = {
   rateLimitRowsHtml: () => '', formatTokenCount: () => '0',
   formatLatency: () => '-', formatRate: () => '-', accountProxyHTML: () => '',
   syncGroupFilter: () => {}, syncStateFilter: () => {}, ACC_STATES: [], accStateFilter: '',
+  // 多选与归类同样是模块级状态（抽取范围外）：按真实初值注入。
+  accSel: new Set(), syncAccSelBar: () => {},
   // 下拉重建只碰 DOM，本测试关心筛选与批量作用域
+  syncGroupFilter: () => {},   // 下拉重建只碰 DOM，本测试关心筛选与批量作用域
+  wCell: () => '<td></td>',
+  inFlightCell: s => '<td>' + (s.in_flight || 0) + '</td>',
   accRealmFilter: 'all', lastAccountsList: [],
   accGroupFilter: '', lastVisibleAccounts: [],
 };

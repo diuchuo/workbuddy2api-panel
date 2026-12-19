@@ -399,6 +399,8 @@ func NewHandler(cfg Config) *Handler {
 	// /v1/models 是双协议共用端点：Anthropic 官方 SDK 用 x-api-key，
 	// OpenAI 系客户端用 Bearer，两种携带方式都必须放行（见 withDualAuth）。
 	h.mux.HandleFunc("GET /v1/models", h.withDualAuth(h.models))
+	// Codex 原生模型目录（issue #406）：{"models":[...]}，供 Codex 桌面端的 model_catalog_url 拉取。
+	h.mux.HandleFunc("GET /codex/models", h.withAuth(h.codexModels))
 	h.mux.HandleFunc("GET /v1/capacity", h.withAuth(h.capacity))
 	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
 	h.mux.HandleFunc("GET /healthz", h.healthz)
@@ -930,6 +932,9 @@ func (h *Handler) modelList() []map[string]any {
 		if h.hiddenModel("cn", mi.ID) {
 			continue
 		}
+		if h.cfg.Upstream != nil && h.cfg.Upstream.ModelGone("cn", mi.ID) {
+			continue
+		}
 		entry := map[string]any{
 			"id":       "cn:" + mi.ID,
 			"object":   "model",
@@ -990,6 +995,9 @@ func (h *Handler) modelList() []map[string]any {
 				continue
 			}
 			if h.hiddenModel("global", id) {
+				continue
+			}
+			if h.cfg.Upstream != nil && h.cfg.Upstream.ModelGone("global", id) {
 				continue
 			}
 			entry := map[string]any{
@@ -1710,6 +1718,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	queueWaited := false
 	// slotWaited 本次请求是否已经为「号都在途占满」等过一轮名额（issue #117）。
 	slotWaited := false
+	// paramInvalidRetried 本次请求是否已为 11133（模型供应商拒绝参数）同号重试过一次。
+	// 11133 的既定口径是请求级 fail-fast（同 body 换号也拒），但线上实测它也会偶发：
+	// 2026-12-18 postlook-client 会话 13:46:17 被 11133 拒，19s 后下一轮（236K 前缀与
+	// 3 张图完全相同）就成功了，且上游拒前已烧 7.4s（不像参数校验的秒拒）。故给一次
+	// 同号重试（保住账号级前缀缓存，不换号不罚号、不占 MaxRotate 槽位），仍 11133
+	// 才按原样 400 透传。
+	paramInvalidRetried := false
+	// paramInvalidRetryUID 非空 = 下一轮要钉死用这个账号重试（11133 偶发重试：同号才能
+	// 保住账号级前缀缓存，换号就是几十万 token 的全量 miss）。
+	paramInvalidRetryUID := ""
 
 	// 会话粘性：从请求体提取会话键并解析绑定号（找不到/无效则 stickyUID 为空，走普通轮换）。
 	// ExtractKey 与粘性开关解耦（issue #35 侧）：关闭粘性时会话头族的聚合主键仍按
@@ -1748,7 +1766,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		stickyModel = "global:" + bareModel
 	}
 	stickyUID := ""
-	if stickAllowed && h.cfg.Session != nil && bindKey != "" {
+	// 今日到期积分优先清仓（硬路由）开启期间绕过会话粘性：请求每次按池内今日到期
+	// 顺序重新选号（含切号导致的前缀缓存失效），不再把会话钉在旧绑定号上。
+	// 关闭后粘性自动恢复；已存在的绑定保留到 TTL 过期。
+	followExpiringToday := h.cfg.Pool.ExpiringTodayFirst()
+	if stickAllowed && h.cfg.Session != nil && bindKey != "" && !followExpiringToday {
 		// 按模型解析：绑定号在**当前模型**被 6004 限额时视为不可用 → 重新分配，
 		// 而不是钉在限额号上反复失败（"限额后换不动号"的正解）。
 		// 用 routeModel 而非 peek.Model（issue #30）：映射后必须按真实模型的
@@ -2056,7 +2078,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// acct==nil 的 fallback/429 出口。这保证「最后一个号 6004」也能进入备用模型，
 		// 不会因为 for i < MaxRotate 的条件先退出循环。
 		var acct *auth.Auth
-		if !accountBudgetSpent && stickyUID != "" {
+		if paramInvalidRetryUID != "" {
+			// 11133 偶发重试：钉死同号（不走 sticky / tried 路径）。该号若已不可用
+			// （冷却 / 在途占满 / 模型限额）→ PickByUIDForModel 返回 nil，下面照常回落常规选号。
+			acct = h.cfg.Pool.PickByUIDForModel(paramInvalidRetryUID, curModel)
+			paramInvalidRetryUID = ""
+			if acct != nil && realm != "" && acct.Realm() != realm {
+				acct = nil
+			}
+		} else if !accountBudgetSpent && stickyUID != "" {
 			// 本地配额是选号前判据：粘性号到线也必须让路，不能因为「粘性」绕过。
 			// ★这里用 Unbind 而不是 Demote：配额是按天（到 reset 才恢复）的结构性不可用，
 			// 到 reset 时前缀缓存早已过期，「保留暖号」收益接近零，却会长期占掉
@@ -2652,6 +2682,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 「全号轮转同样被拒」；11151 的空段本该在出站前就补掉，走到这里是兜底；
 			// 11102 见 issue #280：模型 id 不存在时三个号 4.1s 一字不差）
 			if kind == upstream.ErrBadParams || kind == upstream.ErrModelParamInvalid || kind == upstream.ErrEmptyContent || kind == upstream.ErrModelMissing {
+				// 11133 偶发：同号重试一次（见 paramInvalidRetried 注释）。
+				if kind == upstream.ErrModelParamInvalid && upstream.IsModelParamInvalid(string(respBody)) && !paramInvalidRetried {
+					paramInvalidRetried = true
+					log.Printf("retry: model=%s acct=%s upstream 11133 model_param_invalid（疑似偶发），%s 后同号重试一次",
+						bareModel, acct.UID, paramInvalidRetryWait)
+					if !sleepCtx(r.Context(), paramInvalidRetryWait) {
+						break // 客户端已断连：不必再试
+					}
+					failKeepBinding(acct.UID)
+					paramInvalidRetryUID = acct.UID // 下一轮钉死同号（保住前缀缓存）
+					i--                             // 重试不消耗 MaxRotate 槽位
+					continue
+				}
 				code, fallback := "bad_params", "chat request body was rejected by upstream"
 				switch kind {
 				case upstream.ErrModelParamInvalid:
@@ -2721,7 +2764,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		h.cfg.Pool.BlockModelClear(acct.UID, curModel)
 		// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
 		// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
-		if stickAllowed && bindKey != "" && h.cfg.Session != nil {
+		// 今日到期硬路由开启期间不写绑定（下次请求仍按池内今日到期顺序选号）。
+		if stickAllowed && bindKey != "" && h.cfg.Session != nil && !followExpiringToday {
 			h.cfg.Session.Bind(bindKey, acct.UID)
 		}
 		if peek.Stream && !h.cfg.PseudoStream {
@@ -2734,7 +2778,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// max_tokens 补回可用值（与出站抬额度同一口径、按目录封顶，见 upstream.OutputBudgetFloor）。
 			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc,
 				h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort))
-			cont.narrationOff = h.loadLive().NarrationOff
+			live := h.loadLive()
+			cont.narrationOff = live.NarrationOff
+			cont.toolOnlyOff = live.ToolOnlyOff
 			defer cont.Close()
 			stats := newChatStatsReaderSince(cont, st.start)
 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
@@ -2882,6 +2928,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 							logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(payload, 200))
 					}
 				}
+			case abnormalFinishReason(stats.FinishReason()):
+				// An explicit terminal abort is not a normal end or an SSE error frame.
+				// hub 423c771ce：error / network_error 同样是「没跑完」，落到 default
+				// 会被记成 success。Preserve the committed HTTP 200 and forwarded SSE;
+				// only classify the log.
+				st.finishReason = stats.FinishReason()
+				if r.Context().Err() != nil {
+					st.outcome = reqlog.OutcomeInterrupted
+				} else {
+					st.outcome = reqlog.OutcomeStreamError
+				}
 			case stats.SawToolCalls() && !hasUsage && usageRequested(body):
 				st.outcome = reqlog.OutcomeInterrupted
 				log.Printf("WARN: [server] stream acct=%s model=%s: 工具调用流在末帧 usage 前结束（finish=%q，客户端拿到的参数可能半截）",
@@ -3004,7 +3061,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			st.status = http.StatusOK
 			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc,
 				h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort))
-			cont.narrationOff = h.loadLive().NarrationOff
+			live := h.loadLive()
+			cont.narrationOff = live.NarrationOff
+			cont.toolOnlyOff = live.ToolOnlyOff
 			cont.pseudo = true
 			stats := newChatStatsReaderSince(cont, st.start)
 			stopKeepalive := upstream.PseudoKeepalive(w, h.cfg.HeadKeepalive)
@@ -4042,6 +4101,11 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		h.cfg.Pool.Cooldown(uid, pool.CoolSoft, h.softCooldown(), "account fault (14017)")
 	case upstream.ErrServer:
 		// 5xx 上游故障：Classify 已把 ≥500 判为 ErrServer，在此喂熔断计数（不再手写 status>=500）。
+		// 例外：无业务码的裸 HTTP 500（Bare500）不罚号，只换号（hub 5c004c91d）。
+		if uerr != nil && uerr.Bare500 {
+			log.Printf("WARN: [server] acct=%s: 裸 HTTP 500 无业务码，不罚号（换号继续）", logfmt.Label(uid, ""))
+			return
+		}
 		h.cfg.Pool.NoteError(uid)
 	case upstream.ErrContentBlocked:
 		// 内容策略拦截（误报）：内容问题非账号问题，不罚账号（无冷却/熔断/NoteError）。
@@ -4418,4 +4482,14 @@ func applyCORS(h http.Header, origin string, authRequired bool) bool {
 	h.Set("Access-Control-Max-Age", "600")
 	h.Add("Vary", "Origin") // 响应随 Origin 变化，避免被共享缓存串用
 	return true
+}
+
+// abnormalFinishReason 上游流式结束给出的「没跑完」标记（hub 423c771ce）：
+// abort/aborted 之外，error / network_error 也不能落进 default 被记成 success。
+func abnormalFinishReason(s string) bool {
+	switch strings.TrimSpace(strings.ToLower(s)) {
+	case "error", "abort", "aborted", "network_error":
+		return true
+	}
+	return false
 }

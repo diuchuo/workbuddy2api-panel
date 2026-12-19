@@ -87,6 +87,9 @@
       "deepseek-v4-flash": 600
     },
     "idle_timeout_seconds": 300,
+    "model_idle_timeout_seconds": {
+      "deepseek-v4.1-flash|high": 600
+    },
     "_comment_connpool": "出站连接池按账号凭据隔离：同一上游主机下两个账号绝不共用一条 TCP/TLS（连接层身份隔离，不是性能调优）。关掉即回落单池。",
     "conn_pool_per_credential": true,
     "conn_pool_max_identities": 512,
@@ -105,6 +108,9 @@
   "features": {
     "sanitize_blacklist_fingerprints": true,
     "sanitize_brand_scope": "identity",
+    "redact_enabled": false,
+    "redact_words": [],
+    "redact_allow": [],
     "login_bind_proxy": true,
     "proxy_exit_lookup": false,
     "embeddings_enabled": false,
@@ -113,6 +119,8 @@
     "busy_retry": true,
     "busy_wait_seconds": 60,
     "narration_enabled": true,
+    "hosted_web_search_enabled": true,
+    "toolonly_enabled": true,
     "watermark_strip_enabled": false,
     "_comment": "three_d_enabled: 混元 3D 总开关（默认 false）。打开后 /v1/3d/* 与 MCP 工具 generate_3d / get_3d_task 才可用。three_d_auto_token: 自动签发（默认 true）——用账号自己的 access token 调官方 /v2/api-keys 换 ck_t_ 临时云凭证，按账号缓存，上游拒绝时自动重签；显式 false 退回手工凭证表。three_d_temp_tokens: 手工覆盖表（键=账号 UID，\"*\" 兜底），填了的账号不再签发；静态 API Key 账号（ck_/pt_ 前缀）签不了。凭证只进内存，不会写日志或回显到面板。",
     "three_d_enabled": false,
@@ -160,6 +168,7 @@
     "idle_weight_per_hour": 0.5,
     "idle_weight_max": 5.0,
     "prefer_expiring": true,
+    "expiring_today_first": false,
     "expiring_soon": "168h",
     "account_priority": {},
     "account_share": {},
@@ -191,10 +200,13 @@
   "metrics": { "enabled": false },
   "budget": { "daily_credit_limit": 0, "burst_credit_limit": 0, "cache_low_rate": 0 },
   "alerting": {
+    "_comment": "pool_pct_threshold：额度池使用率告警阈值（model_limits 页 pool.pct，0.9 = 90%），0 = 关闭（pct 是推算额度，可能长时间 > 1，开前先看文案里的受限账号数）；pool_pct_models：逗号分隔模型全名（如 cn:deepseek-v4.1-flash），空 = 全部。飞书 / Lark 群机器人 webhook 自动转 text 消息格式。",
     "enabled": false,
     "webhook_url": "",
     "min_healthy_cn": 1,
-    "min_healthy_global": 0
+    "min_healthy_global": 0,
+    "pool_pct_threshold": 0,
+    "pool_pct_models": ""
   },
   "watchdog": {
     "_comment": "上游目录改版监控：定期对 /v1/models 结果取指纹，模型新增/下线或能力字段变动时经 alerting.webhook_url 通知。默认关闭——只在想第一时间知道上游改了目录时开。",
