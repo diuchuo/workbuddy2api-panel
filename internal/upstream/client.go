@@ -1104,10 +1104,10 @@ type Client struct {
 	UserAgent string
 
 	// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` + X-IDE-Version）。
-	// 空 = 内置默认（对齐官方 CN 5.13.1 / GL 5.12.5 分发包）。
+	// 空 = 内置默认（对齐官方 CN 5.13.2 / GL 5.13.4 分发包）。
 	ClientVersion string
 
-	// CliVersion 出站 UA 中 `CLI/<ver>` 段版本。空 = 内置默认（CN 分发包内置 CLI 2.185.0，GL 为 2.181.0）。
+	// CliVersion 出站 UA 中 `CLI/<ver>` 段版本。空 = 内置默认（CN / GL 分发包内置 CLI 都是 2.185.0）。
 	CliVersion string
 
 	// ClientName 用量归属头取值（X-Product / X-IDE-Name / X-IDE-Type / X-IDE-Version）。
@@ -1426,7 +1426,8 @@ func (c *Client) prepareBody(body []byte, realm, uid, conversationID, convReqID,
 	// prompt_cache_key 注入（P0 费用优化，费用降 ~17×）：按账号隔离的稳定缓存键，
 	// 让同一客户端对同一账号的连续请求命中上游前缀缓存。与 body 归一化共用
 	// prepareBodyOpt 的同一次 map 解析，不再二次 Unmarshal/Marshal。
-	return prepareBodyOpt(body, c.SanitizeFingerprints.Load(), c.brandScopeGlobal(), efforts, defs, maxOut, realm, c.EffortPolicy(), uid, conversationID, true, int(c.KeepRecentRounds.Load()), convReqID, traceID)
+	// cliVersion 供 extra_vars.harnessMetadata.harnessVersion 用（与出站 UA 的 CLI/ 段同源）。
+	return prepareBodyOpt(body, c.SanitizeFingerprints.Load(), c.brandScopeGlobal(), efforts, defs, maxOut, realm, c.EffortPolicy(), uid, conversationID, true, int(c.KeepRecentRounds.Load()), convReqID, traceID, c.cliVersionForRealm(realm))
 }
 
 // effortsSnapshot 返回 effort 能力缓存副本；nil 表示未知（透传不降级）。
@@ -2017,11 +2018,12 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			kind := Classify(resp.StatusCode, string(raw))
 			// 这一行是排查「上游到底回了什么」的唯一入口，截断长度不能太短：
 			// 200 字符时连 `retry_policy:{retry:true,retry_af…` 都截在值前面（#188
-			// 实案），运维据此判断不了 retry_after 是秒还是毫秒。512 足够把业务码、
-			// 文案、retry_policy 与 requestId 一起带出来，又不至于把日志冲成一片。
+			// 实案），运维据此判断不了 retry_after 是秒还是毫秒。1024 能把业务码、
+			// 文案、retry_policy 与 requestId 一起带出来，也覆盖带嵌套 data/error
+			// 对象的较长信封，又不至于把日志冲成一片。
 			// Error.Msg 仍按 200 截断——那条会透传给客户端，不跟着放大。
 			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
-				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 512))
+				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 1024))
 			// ≥400 直接返回（#119 后 global 单路径 /v2，chat 层无 fallback 链）。
 			// 分类一次、随 Kind 信封返回（含 Retry-After 头解析）：
 			// ErrNone 是防御分支（≥400 不应产生 None），返回原文让 handler 兜底。
@@ -2303,6 +2305,39 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 	// 按探测账号的 realm 写入对应桶：CN 探测只进 cn 桶，global 同模型名不被污染（C-2）。
 	c.storeEfforts(a.Realm(), cache, defCache)
 	return out, nil
+}
+
+// CatalogProbeAccounts 模型目录探测最多尝试的账号数。单号 401/失效时顺延下一个号，
+// 但不在坏号遍地的池里无上限重试（每号一次探测 = v3/config + 企业端点两路上游请求）。
+const CatalogProbeAccounts = 3
+
+// FetchModelsFirstOK 按候选账号顺序拉 CN 模型目录，首个成功即返回（含所用账号）；
+// 全部失败返回最后一个错误与最后尝试的账号（调用方沿用该账号，语义同单号旧实现）。
+//
+// 只换号、不 NoteError：目录拉取失败 ≠ 账号 chat 不可用，喂 chat 熔断器会跨界惩罚
+// （既有口径见 handler.fetchDynamicModels 的注释与上游 9832283）。
+func (c *Client) FetchModelsFirstOK(accts []*auth.Auth) ([]ModelInfo, *auth.Auth, error) {
+	var last *auth.Auth
+	var lastErr error
+	for _, a := range accts {
+		if a == nil {
+			continue
+		}
+		last = a
+		infos, err := c.FetchModels(a)
+		if err == nil && len(infos) > 0 {
+			return infos, a, nil
+		}
+		if err == nil {
+			err = fmt.Errorf("models api returned empty list")
+		}
+		lastErr = err
+		log.Printf("WARN: [upstream] fetch models: acct=%s 探测失败（%v），尝试下一个账号", a.UID, err)
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no available account")
+	}
+	return nil, last, lastErr
 }
 
 // mergeModelInfos 合并两路模型目录：primary 为主（同 id 以 primary 条目为准——
@@ -2925,6 +2960,7 @@ func (c *Client) fetchV3ConfigModelMap(a *auth.Auth, ua string) (map[string]Mode
 	// X-Client-*：真机 /v3/config 3/3 条都带（含 CLI 两段式 UA 那条），
 	// 证明注入挂在共享 HTTP 层而非某个 RPC 模块上。按 realm 隔离注入。
 	c.injectClientIdentityHeaders(req, a)
+	c.injectDeviceToken(req, a)
 	resp, err := c.do(req, a, false)
 	if err != nil {
 		return nil, nil, err
